@@ -3028,6 +3028,93 @@ fn sbomify_access(paths: &SbomifyPaths) -> Vec<Access> {
     ]
 }
 
+/// What the hosted and self-hosted sbomify MCP profiles both have to say.
+const SBOMIFY_MCP_NOTE: &str =
+    "sbomify's MCP server offers OAuth to a client that signs in, but an OAuth session \
+     there reads and never writes, and the grant lives in the agent's own client; it \
+     also takes a personal access token as a bearer token, and that is what this \
+     profile enrols, so the credential stays in the proxy. The token's scopes decide \
+     which tools `tools/list` returns and its owner's role still applies underneath, \
+     so narrow it in sbomify too: a token with no write scope is never shown \
+     `upload_artifact`, and is refused if it calls it anyway. No tool deletes, and the \
+     outward acts — Trust Center visibility, publishing an advisory, approving a VEX \
+     submission, ENISA reports, members, the VDP, security.txt and the Declaration of \
+     Conformity — are not tools at all, so no level here can reach them. Rate limits \
+     are per token and shared with the REST API, so give the proxy a token of its own \
+     rather than CI's, and expect a 429 with `Retry-After` when it runs out. sbomify's \
+     own audit log will name that one token for every agent behind the proxy; which \
+     agent made a call is in this proxy's log. An artifact travels base64 in the \
+     `upload_artifact` call itself, up to the server's `MCP_MAX_UPLOAD_BYTES` (100 MB \
+     by default).";
+
+/// What `read`, `triage`, `publish` and `write` mean for sbomify's MCP server:
+/// the REST levels, on the tools that make those calls.
+///
+/// sbomify registers no tool that deletes, administers or publishes outward —
+/// Trust Center visibility, advisories, VEX approval, ENISA reports and members
+/// are refused at registration, whatever the token holds — so `write` has
+/// nothing left to hold back. What the narrow levels decide is the same thing
+/// the REST ones do: which of sbomify's roles the agent is standing in for.
+fn sbomify_mcp_access() -> Vec<Access> {
+    // Every read tool in 26.12.0 is spelled with one of these verbs, and no
+    // tool that writes is. A new read outside them prompts rather than being
+    // denied, the way every MCP profile here treats a catalog that moves.
+    const READS: &[&str] = &["get_*", "list_*", "search_*", "validate_*", "preview_*"];
+    // Both go to sbomify's own approval queue: the agent proposes a VEX
+    // statement and a person in sbomify decides it, which is why approving one
+    // is not a tool at all.
+    const TRIAGE: &[&str] = &["submit_vex_for_approval", "withdraw_vex_submission"];
+    // The CI bot's writes, as `sbomify --access publish` has them: an artifact,
+    // a VEX document, a document file, a release and filing an artifact into
+    // one. `link_release` pulls another product's release into this one's
+    // aggregate SBOM, so it stays with the other writes.
+    const PUBLISH: &[&str] = &[
+        "upload_artifact",
+        "upload_vex",
+        "create_document",
+        "create_release",
+        "tag_artifact_to_release",
+    ];
+    let reads = || rule("reads", &["tools/call"], READS, "allow");
+    let rest = || rule("other-tools", &["tools/call"], &["**"], "ask");
+    vec![
+        access(
+            "read",
+            "the tools that look things up; everything else prompts",
+            &[],
+            vec![reads(), rest()],
+        ),
+        access(
+            "triage",
+            "reads, plus proposing a VEX statement for a person in sbomify to \
+             approve; everything else prompts",
+            &[],
+            vec![
+                reads(),
+                rule("triage", &["tools/call"], TRIAGE, "allow"),
+                rest(),
+            ],
+        ),
+        access(
+            "publish",
+            "reads, plus uploading artifacts and filing them into releases; \
+             everything else prompts",
+            &[],
+            vec![
+                reads(),
+                rule("publish", &["tools/call"], PUBLISH, "allow"),
+                rest(),
+            ],
+        ),
+        access(
+            "write",
+            "every tool the server exposes — none of them deletes or publishes outward",
+            &[],
+            vec![rule("tools", &["tools/call"], &["**"], "allow")],
+        ),
+    ]
+}
+
 /// The Screenly v4 resources that make up what plays: content, its grouping,
 /// the playlists it is scheduled in, and the labels that point playlists at
 /// screens. Both spellings, because v4.1 is a superset served beside v4 rather
@@ -4596,6 +4683,72 @@ pub fn catalog() -> Vec<Profile> {
                     .into(),
             ),
             probe: Some("/workspaces/".into()),
+        },
+        Profile {
+            id: "sbomify-mcp".into(),
+            title: "sbomify MCP server".into(),
+            vendor: "sbomify".into(),
+            summary: "sbomify's hosted MCP server, fronted with a personal access token \
+                      instead of a browser sign-in."
+                .into(),
+            default_name: "sbomify-mcp".into(),
+            credential: Credential {
+                about: "a personal access token — the same kind the REST profiles take; \
+                        its scopes decide which tools the server lists"
+                    .into(),
+                url: "https://app.sbomify.com/workspaces/settings/#tokens".into(),
+            },
+            vars: vec![],
+            service: Service::McpHttp {
+                url: "https://app.sbomify.com/mcp".into(),
+                auth: AuthTemplate::Bearer,
+            },
+            access: sbomify_mcp_access(),
+            note: Some(SBOMIFY_MCP_NOTE.into()),
+            probe: None,
+        },
+        Profile {
+            id: "sbomify-mcp-self-hosted".into(),
+            title: "sbomify MCP server (self-hosted)".into(),
+            vendor: "sbomify".into(),
+            summary: "The same MCP server on staging or an install of your own.".into(),
+            default_name: "sbomify-mcp".into(),
+            credential: Credential {
+                about: "a personal access token from *that* install, under workspace \
+                        settings → Tokens — an app.sbomify.com token is not valid anywhere \
+                        else"
+                    .into(),
+                url: "https://github.com/sbomify/sbomify/blob/master/docs/mcp.md".into(),
+            },
+            vars: vec![
+                v(
+                    "host",
+                    "your sbomify host, the one in its `APP_BASE_URL`, e.g. \
+                     `sbomify.example.com` — no scheme, no `/mcp`; a port goes here too \
+                     (`localhost:8000`)",
+                    None,
+                ),
+                v(
+                    "scheme",
+                    "`https`, or `http` for an install that terminates TLS nowhere — the \
+                     token crosses that wire in a header",
+                    Some("https"),
+                ),
+            ],
+            service: Service::McpHttp {
+                url: "{scheme}://{host}/mcp".into(),
+                auth: AuthTemplate::Bearer,
+            },
+            access: sbomify_mcp_access(),
+            note: Some(format!(
+                "The same server and the same rules as `sbomify-mcp`, at the host you \
+                 name. It needs sbomify 26.12.0 or later — an older install answers \
+                 `/mcp` with a 404 — and it answers only on the hostname in that \
+                 install's `APP_BASE_URL` (or `MCP_ALLOWED_HOSTS`): any other name, a \
+                 custom Trust Center domain included, is a 421 Misdirected Request. \
+                 {SBOMIFY_MCP_NOTE}"
+            )),
+            probe: None,
         },
         // ---------------- Screenly ----------------
         Profile {
@@ -7393,6 +7546,178 @@ mod tests {
         assert!(host_is_a_var("{scheme}://{host}/api/v2"));
         assert!(!host_is_a_var("https://{region}.posthog.com"));
         assert!(!host_is_a_var("https://app.sbomify.com/api/v2"));
+    }
+
+    /// The tools sbomify 26.12.0 registers that only read, from
+    /// `sbomify/apps/mcp/tools/` — every one without `writes=True`.
+    const SBOMIFY_MCP_READS: &[&str] = &[
+        "list_advisories",
+        "get_advisory",
+        "list_advisory_proposals",
+        "list_artifacts",
+        "get_artifact",
+        "get_artifact_packages",
+        "list_documents",
+        "get_document",
+        "get_assessments",
+        "get_crypto_inventory",
+        "list_plugins",
+        "get_workspace_summary",
+        "list_products",
+        "get_product",
+        "list_components",
+        "get_component",
+        "list_releases",
+        "get_release",
+        "get_component_metadata",
+        "get_cra_assessment",
+        "get_cra_step",
+        "get_cra_export",
+        "list_cra_reports",
+        "get_cra_report",
+        "list_control_catalogs",
+        "list_controls",
+        "get_control",
+        "search_licenses",
+        "validate_license_expression",
+        "get_product_eol_readiness",
+        "list_contact_profiles",
+        "get_contact_profile",
+        "get_vulnerability_summary",
+        "list_vulnerabilities",
+        "get_release_risk_report",
+        "list_suppliers",
+        "get_fix_prompt",
+        "list_vex_submissions",
+        "get_vex_submission",
+        "get_vulnerability_kpis",
+        "get_vulnerability_trends",
+        "get_component_triage",
+        "preview_vex",
+        "list_lifecycle_events",
+        "list_support_definitions",
+    ];
+
+    /// And the ones that write — `writes=True` in the same files.
+    const SBOMIFY_MCP_WRITES: &[&str] = &[
+        "create_advisory",
+        "update_advisory",
+        "set_advisory_product_status",
+        "add_advisory_product",
+        "post_advisory_update",
+        "rerun_assessment",
+        "create_product",
+        "update_product",
+        "add_component_to_product",
+        "add_product_identifier",
+        "update_product_identifier",
+        "add_product_link",
+        "update_product_link",
+        "create_component",
+        "update_component",
+        "update_component_metadata",
+        "update_release",
+        "link_release",
+        "start_cra_assessment",
+        "save_cra_step",
+        "update_cra_finding",
+        "add_cra_observation",
+        "generate_cra_document",
+        "create_document",
+        "update_document",
+        "create_contact_profile",
+        "update_contact_profile",
+        "assign_contact_profile",
+        "upload_artifact",
+        "upload_vex",
+        "create_release",
+        "tag_artifact_to_release",
+        "create_supplier",
+        "update_supplier",
+        "submit_vex_for_approval",
+        "withdraw_vex_submission",
+    ];
+
+    /// The server's alternative to OAuth is a PAT in the ordinary bearer
+    /// header, which is what lets the proxy hold the credential rather than an
+    /// OAuth session in the agent's client — one that could not write anyway.
+    #[test]
+    fn sbomify_mcp_holds_a_bearer_token_on_both_hosts() {
+        let hosted = get("sbomify-mcp").unwrap();
+        assert_eq!(hosted.endpoint(), "https://app.sbomify.com/mcp");
+        let self_hosted = get("sbomify-mcp-self-hosted").unwrap();
+        assert!(
+            resolve_vars(&self_hosted, &[]).is_err(),
+            "self-hosted needs a host"
+        );
+        let vars = resolve_vars(&self_hosted, &["host=sbomify.example.com".into()]).unwrap();
+        let service = substitute_service(&self_hosted.service, &vars, "").unwrap();
+        assert_eq!(service.endpoint(), "https://sbomify.example.com/mcp");
+        for profile in [&hosted.service, &service] {
+            match build_auth(profile, "op://Private/sbomify/pat", &vars, &[]).unwrap() {
+                AuthSpec::Bearer { secret } => assert_eq!(secret, "op://Private/sbomify/pat"),
+                other => panic!("sbomify's MCP server takes a bearer PAT, got {other:?}"),
+            }
+        }
+        // Not an upstream: an MCP profile has no probe, and must not claim the
+        // REST profile's `/workspaces/` for the host it shares.
+        assert_eq!(hosted.probe, None);
+        assert_eq!(self_hosted.probe, None);
+        for id in ["sbomify-mcp", "sbomify-mcp-self-hosted"] {
+            let profile = get(id).unwrap();
+            let names: Vec<_> = profile.access.iter().map(|l| l.name.clone()).collect();
+            // The REST profile's vocabulary, so `--access publish` means the
+            // CI bot whichever surface the agent is on.
+            assert_eq!(names, ["read", "triage", "publish", "write"], "`{id}`");
+            assert_eq!(
+                format!("{:?}", profile.access),
+                format!("{:?}", hosted.access),
+                "`{id}` should be the hosted rules at another host"
+            );
+        }
+    }
+
+    /// Every tool sbomify 26.12.0 registers, at every level: a read is allowed
+    /// everywhere, and a write only where its role writes it. If the read verbs
+    /// ever caught a write, `read` would hand it over without asking.
+    #[test]
+    fn sbomify_mcp_levels_decide_every_tool_the_server_registers() {
+        let at = |level: &str, tool: &str| decides("sbomify-mcp", level, "tools/call", tool);
+        let triage = ["submit_vex_for_approval", "withdraw_vex_submission"];
+        let publish = [
+            "upload_artifact",
+            "upload_vex",
+            "create_document",
+            "create_release",
+            "tag_artifact_to_release",
+        ];
+        for level in ["read", "triage", "publish", "write"] {
+            for tool in SBOMIFY_MCP_READS {
+                assert_eq!(
+                    at(level, tool).as_deref(),
+                    Some("allow"),
+                    "`{tool}` at `{level}`"
+                );
+            }
+        }
+        for tool in SBOMIFY_MCP_WRITES {
+            let expect = |level: &str, allowed: bool| {
+                assert_eq!(
+                    at(level, tool).as_deref(),
+                    Some(if allowed { "allow" } else { "ask" }),
+                    "`{tool}` at `{level}`"
+                );
+            };
+            expect("read", false);
+            expect("triage", triage.contains(tool));
+            expect("publish", publish.contains(tool));
+            expect("write", true);
+        }
+        // A tool this list has not met yet prompts at the narrow levels rather
+        // than being denied or waved through.
+        for level in ["read", "triage", "publish"] {
+            assert_eq!(at(level, "approve_vex_submission").as_deref(), Some("ask"));
+        }
     }
 
     /// Discourse has no hosted default: every forum is its own host, and the
