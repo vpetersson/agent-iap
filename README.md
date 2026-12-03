@@ -390,6 +390,9 @@ What this gives you:
   the console, refuses every request without an edit, a reload or a restart,
   and cannot be lifted by anything that rewrites the policy file
   ([§ Stopping everything](docs/enrolling.md#stopping-everything)).
+- An upstream marked `read_only` takes only GET, HEAD and OPTIONS, whatever
+  the rules say, and `w` on the console switches it without touching a rule
+  ([§ Read-only upstreams](docs/policy-file.md#read-only-upstreams)).
 - No command grants anything by default, and no grant covers a service that was
   not in the file when it was written: an `allow` rule has to name the service
   it is about, `--any-target` being the blanket grant asked for by name, and
@@ -427,6 +430,9 @@ What it does not give you, and you should know before relying on it:
 - **The ACL sees method, path and tool name, not intent.** It cannot tell a
   reasonable `POST /v1/messages` from an expensive one. Use `ask` where the
   distinction matters.
+- **Read-only is judged by method.** It cuts off an API that reads over POST
+  and does not stop one that writes over GET, and it is in the policy file, so
+  whoever can edit that can lift it.
 - **A time-bound rule is checked when a request arrives, against this host's
   clock.** A call admitted inside the window runs to completion after it shuts,
   and a host clock that is wrong opens the window at the wrong time

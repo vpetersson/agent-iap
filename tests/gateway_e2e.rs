@@ -877,3 +877,99 @@ async fn the_log_verifies_after_a_session_through_the_gateway() {
         "startup, the session, one allowed call and one refusal"
     );
 }
+
+/// An upstream marked `read_only`, a rule that allows anything on it, and an
+/// agent granted only it. The URL is never dialled: both refusals land first.
+const READ_ONLY_UPSTREAM: &str = r#"
+[[agents]]
+id = "reader"
+token_sha256 = "READER_HASH"
+targets = ["locked"]
+
+[[upstreams]]
+name = "locked"
+base_url = "http://127.0.0.1:9"
+read_only = true
+
+[[acl]]
+name = "locked-wide-open"
+target = "locked"
+methods = ["*"]
+paths = ["**"]
+action = "allow"
+"#;
+
+async fn call_as_reader(harness: &Harness, arguments: Value) -> Value {
+    harness
+        .rpc_as(
+            "iap_reader",
+            "tools/call",
+            json!({ "name": "iap_request", "arguments": arguments }),
+        )
+        .await["result"]
+        .clone()
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_iap_request__when_a_read_only_upstream_gets_a_post_an_allow_rule_covers__should_refuse_it_as_read_only(
+) {
+    let harness = spawn(&READ_ONLY_UPSTREAM.replace(
+        "READER_HASH",
+        &agent_iap::identity::token_hash("iap_reader"),
+    ))
+    .await;
+
+    let result = call_as_reader(
+        &harness,
+        json!({ "upstream": "locked", "method": "POST", "path": "/v1/messages" }),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": "read_only: `locked` is read-only — POST /v1/messages on `locked` is \
+                         refused whatever the rules say; only GET, HEAD and OPTIONS reach it"
+            }],
+            "isError": true
+        })
+    );
+}
+
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_iap_request__when_a_get_to_a_read_only_upstream_carries_a_method_override__should_refuse_it_as_read_only(
+) {
+    let harness = spawn(&READ_ONLY_UPSTREAM.replace(
+        "READER_HASH",
+        &agent_iap::identity::token_hash("iap_reader"),
+    ))
+    .await;
+
+    let result = call_as_reader(
+        &harness,
+        json!({
+            "upstream": "locked",
+            "method": "GET",
+            "path": "/v1/models",
+            "headers": { "X-HTTP-Method-Override": "DELETE" }
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        result,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": "read_only: `locked` is read-only and the request carries \
+                         `x-http-method-override`, which asks the upstream to treat it as \
+                         another method — send it without that header"
+            }],
+            "isError": true
+        })
+    );
+}

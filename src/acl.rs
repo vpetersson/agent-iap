@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use globset::{Glob, GlobMatcher};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::{AclRuleConfig, Action, Config};
@@ -226,6 +227,9 @@ struct Compiled {
     /// the ordinary case — evaluating a request never has to ask what time it
     /// is.
     any_timed: bool,
+    /// Upstreams that take only GET, HEAD and OPTIONS. In `Compiled` so a
+    /// reload swaps them with the rules they override.
+    read_only_upstreams: HashSet<String>,
 }
 
 /// A rule list that has compiled, waiting to be put in charge.
@@ -235,6 +239,13 @@ pub struct Prepared(Compiled);
 /// otherwise name the rule that decided. Not a rule: it is in no file, it has
 /// no position, and nothing can be written in front of it.
 pub const LOCKDOWN: &str = "<lockdown>";
+
+/// What a refusal names when an upstream marked `read_only` was asked to
+/// write. Like the lockdown, it is not a rule and sits in front of all of them.
+pub const READ_ONLY: &str = "<read-only>";
+
+/// The methods a `read_only` upstream still answers.
+pub const READ_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 
 /// The compiled rule list, behind a lock so the console can replace it.
 ///
@@ -311,6 +322,19 @@ impl Acl {
             };
         }
         let compiled = self.compiled.read();
+        if request.kind == Kind::Http
+            && compiled.read_only_upstreams.contains(&request.target)
+            && !READ_METHODS
+                .iter()
+                .any(|method| request.method.eq_ignore_ascii_case(method))
+        {
+            return Decision {
+                action: Action::Deny,
+                rule: Some(READ_ONLY.to_string()),
+                index: None,
+                outside_window: None,
+            };
+        }
         // One clock reading for the whole rule list, so two rules in the same
         // decision cannot disagree about whether the deadline between them has
         // passed. Skipped entirely when nothing in the file is timed.
@@ -443,6 +467,12 @@ fn compile_all(config: &Config) -> Result<Compiled> {
         rules,
         default: config.acl_default.action,
         any_timed,
+        read_only_upstreams: config
+            .upstreams
+            .iter()
+            .filter(|upstream| upstream.read_only)
+            .map(|upstream| upstream.name.clone())
+            .collect(),
     })
 }
 
@@ -525,6 +555,7 @@ pub(crate) fn path_glob(pattern: &str) -> Result<PathPattern> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(non_snake_case)]
     use super::*;
     use crate::config::AclDefault;
     use chrono::Utc;
@@ -838,6 +869,93 @@ action = "allow"
 "#);
         assert!(!acl.compiled.read().any_timed);
         assert_eq!(acl.expired_count(), 0);
+    }
+
+    const READ_ONLY_POLICY: &str = r#"
+[[upstreams]]
+name = "gh"
+base_url = "https://api.github.com"
+read_only = true
+
+[[upstreams]]
+name = "linear"
+base_url = "https://api.linear.app"
+
+[[acl]]
+name = "wide-open"
+target = "*"
+methods = ["*"]
+paths = ["**"]
+action = "allow"
+"#;
+
+    #[test]
+    fn test_evaluate__when_a_read_only_upstream_gets_a_write__should_deny_over_the_allow_rule() {
+        let acl = acl(READ_ONLY_POLICY);
+        assert_eq!(
+            acl.evaluate(&AccessRequest::http("a", "gh", "post", "/repos/x/issues")),
+            Decision {
+                action: Action::Deny,
+                rule: Some("<read-only>".to_string()),
+                index: None,
+                outside_window: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_evaluate__when_a_read_only_upstream_gets_a_read__should_let_the_rules_decide() {
+        let acl = acl(READ_ONLY_POLICY);
+        let decisions: Vec<Decision> = ["GET", "HEAD", "OPTIONS"]
+            .iter()
+            .map(|method| acl.evaluate(&AccessRequest::http("a", "gh", method, "/user")))
+            .collect();
+        let allowed_by_wide_open = Decision {
+            action: Action::Allow,
+            rule: Some("wide-open".to_string()),
+            index: Some(0),
+            outside_window: None,
+        };
+        assert_eq!(
+            decisions,
+            vec![
+                allowed_by_wide_open.clone(),
+                allowed_by_wide_open.clone(),
+                allowed_by_wide_open,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_evaluate__when_a_writable_upstream_gets_a_write__should_let_the_rules_decide() {
+        let acl = acl(READ_ONLY_POLICY);
+        assert_eq!(
+            acl.evaluate(&AccessRequest::http("a", "linear", "POST", "/graphql")),
+            Decision {
+                action: Action::Allow,
+                rule: Some("wide-open".to_string()),
+                index: Some(0),
+                outside_window: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_evaluate__when_a_reload_lifts_read_only__should_let_the_rules_decide() {
+        let acl = acl(READ_ONLY_POLICY);
+        acl.reload(&config_from(
+            &READ_ONLY_POLICY.replace("read_only = true", ""),
+        ))
+        .unwrap();
+        assert_eq!(
+            acl.evaluate(&AccessRequest::http("a", "gh", "POST", "/repos/x/issues")),
+            Decision {
+                action: Action::Allow,
+                rule: Some("wide-open".to_string()),
+                index: Some(0),
+                outside_window: None,
+            }
+        );
     }
 
     #[test]

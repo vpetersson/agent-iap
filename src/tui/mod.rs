@@ -218,6 +218,7 @@ impl Tab {
                 ("n", "add"),
                 ("e", "edit"),
                 ("v", "verify"),
+                ("w", "read-only"),
                 ("x", "remove"),
             ],
             Tab::Mcp => &[("n", "add"), ("v", "verify"), ("x", "remove")],
@@ -1380,6 +1381,21 @@ impl App {
                     self.verify(name);
                 }
             }
+            (Tab::Upstreams, KeyCode::Char('w')) => {
+                if let Some(upstream) = self
+                    .named_at_cursor(|inventory| {
+                        inventory
+                            .upstreams
+                            .iter()
+                            .flatten()
+                            .map(|row| row.name.clone())
+                            .collect()
+                    })
+                    .and_then(|name| self.policy.config.upstream(&name).cloned())
+                {
+                    self.toggle_read_only(&upstream);
+                }
+            }
             (Tab::Upstreams, KeyCode::Char('x')) => {
                 if let Some(name) = self.named_at_cursor(|inventory| {
                     inventory
@@ -1788,6 +1804,27 @@ impl App {
             KeyCode::Char('n') | KeyCode::Esc => {}
             _ => self.modal = Some(Modal::Confirm(confirm)),
         }
+    }
+
+    /// `w`: no confirmation, because both directions are one key away from
+    /// being undone and neither touches a rule.
+    fn toggle_read_only(&mut self, upstream: &crate::config::UpstreamConfig) {
+        let name = &upstream.name;
+        let read_only = !upstream.read_only;
+        if let Err(error) =
+            crate::enroll::set_upstream_read_only(&self.policy.path, name, read_only)
+        {
+            self.blame(&error);
+            return;
+        }
+        self.say(match read_only {
+            true => format!(
+                "`{name}` is read-only — only GET, HEAD and OPTIONS reach it, \
+                 whatever the rules say; `w` again to lift it"
+            ),
+            false => format!("`{name}` takes writes again — its rules decide"),
+        });
+        self.reload(Said::after_a_write(None));
     }
 
     fn destroy(&mut self, intent: &Destructive, prune: bool) -> Result<String> {
@@ -3400,6 +3437,7 @@ fn sanitise_name(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(non_snake_case)]
     use super::*;
     use crate::acl::AccessRequest;
     use crate::approval::AskingRule;
@@ -3432,6 +3470,62 @@ action = "ask"
 
     fn app_for_test(dir: &std::path::Path) -> App {
         app_with(dir, POLICY)
+    }
+
+    #[tokio::test]
+    async fn test_upstreams_pane__when_w_is_pressed_twice__should_switch_read_only_on_and_off_in_force_and_on_screen(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_for_test(dir.path());
+        app.tab = Tab::Upstreams;
+        app.clamp_cursors();
+        app.cursor[Tab::Upstreams.index()].select(Some(0));
+        let post =
+            crate::acl::AccessRequest::http("claude-code", "github", "POST", "/repos/x/issues");
+
+        app.handle(KeyEvent::from(KeyCode::Char('w'))).unwrap();
+        app.settle().await;
+        let marked_flash = app
+            .flash
+            .as_ref()
+            .map(|flash| (flash.message.clone(), flash.failed));
+        let marked_rule = app.state.acl.evaluate(&post).rule_label().to_string();
+        let marked_screen = render(&mut app, 160, 30);
+
+        app.handle(KeyEvent::from(KeyCode::Char('w'))).unwrap();
+        app.settle().await;
+        let lifted_flash = app
+            .flash
+            .as_ref()
+            .map(|flash| (flash.message.clone(), flash.failed));
+        let lifted_rule = app.state.acl.evaluate(&post).rule_label().to_string();
+        let lifted_screen = render(&mut app, 160, 30);
+
+        assert_eq!(
+            (marked_flash, marked_rule),
+            (
+                Some((
+                    "`github` is read-only — only GET, HEAD and OPTIONS reach it, \
+                     whatever the rules say; `w` again to lift it"
+                        .to_string(),
+                    false
+                )),
+                "<read-only>".to_string()
+            )
+        );
+        assert!(marked_screen.contains("read-only"), "{marked_screen}");
+        assert_eq!(
+            (lifted_flash, lifted_rule),
+            (
+                Some((
+                    "`github` takes writes again — its rules decide".to_string(),
+                    false
+                )),
+                "github-writes-need-a-human".to_string()
+            )
+        );
+        assert!(lifted_screen.contains("read-write"), "{lifted_screen}");
+        assert!(!lifted_screen.contains("read-only"), "{lifted_screen}");
     }
 
     /// The same, for a test that needs its own services in the file.

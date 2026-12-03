@@ -597,6 +597,15 @@ async fn request(state: &AppState, caller: &Caller, arguments: &Value) -> Result
         state.audit.write_best_effort(record);
         return Err(format!("unsignable_request: {reason}"));
     }
+    if let Some(refusal) = gate::method_override_refusal(&upstream, &headers) {
+        record.event = "denied".into();
+        record.decision = Some("deny".into());
+        record.rule = Some(refusal.rule);
+        record.status = Some(refusal.status.as_u16());
+        record.error = Some(refusal.message.clone());
+        state.audit.write_best_effort(record);
+        return Err(format!("{}: {}", refusal.code, refusal.message));
+    }
 
     let access = AccessRequest::http(&agent.id, &upstream.name, method.as_str(), &path);
     match gate::clear(state, caller, &access).await {

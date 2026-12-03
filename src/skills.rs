@@ -320,6 +320,8 @@ fn overview(state: &AppState, agent: &AgentConfig, base: &str) -> Skill {
          A refusal is a tool error whose message names the rule. The codes:\n\n\
          - `policy_denied` — the ACL says no. Final. The rule name is in the \
          message; a different path may be allowed, the same one never will be.\n\
+         - `read_only` — the operator marked that upstream read-only: only GET, \
+         HEAD and OPTIONS reach it, whatever the rules say. Final.\n\
          - `target_not_permitted` — this agent is not granted that upstream at all.\n\
          - `approval_denied` — a human was asked and did not allow it, or nobody \
          was watching to ask.\n\
