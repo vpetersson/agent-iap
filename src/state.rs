@@ -266,9 +266,13 @@ impl AppState {
         // back if the policy is refused, so the proxy goes on reading from the
         // accounts it is still serving.
         let accounts = self.resolver.set_op_accounts(config.op_accounts());
+        let withheld_env = self
+            .resolver
+            .set_withheld_env(crate::secrets::env_credential_names(&config));
         let installed = self.install(config, why);
         if installed.is_err() {
             self.resolver.set_op_accounts(accounts);
+            self.resolver.set_withheld_env(withheld_env);
         }
         installed
     }

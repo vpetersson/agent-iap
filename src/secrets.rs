@@ -8,8 +8,9 @@ use anyhow::{bail, Context, Result};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 /// A resolved credential. Never `Debug`-printed, zeroed when the last handle drops.
@@ -62,6 +63,16 @@ pub enum SecretRef {
     Managed(String),
     /// `literal:sk-...` — supported for tests and demos, warned about on load.
     Literal(String),
+    /// `exec:gcloud auth print-access-token?ttl=3000` — a command whose stdout
+    /// is the credential, for the tokens a local tool mints and renews itself.
+    ///
+    /// Split on whitespace and run directly, never through a shell. With a
+    /// `ttl`, the command runs again shortly before the value is that old;
+    /// without one, it runs again on a reload or when the upstream answers 401.
+    Exec {
+        argv: Vec<String>,
+        ttl: Option<Duration>,
+    },
 }
 
 impl SecretRef {
@@ -96,6 +107,8 @@ impl SecretRef {
             crate::store::Store::check_name(rest)
                 .context("`iap://` names a credential stored by `agent-iap secret set`")?;
             Ok(SecretRef::Managed(rest.to_string()))
+        } else if let Some(rest) = reference.strip_prefix("exec:") {
+            parse_exec(rest)
         } else if let Some(rest) = raw.trim_start().strip_prefix("literal:") {
             // The one scheme whose payload *is* the credential, so only the
             // space in front of it comes off: a trailing one may be part of the
@@ -113,8 +126,8 @@ impl SecretRef {
             bail!(
                 "unrecognised secret reference `{}` — a reference points at the credential \
                  rather than being it. Expected `env:NAME`, `file:/path`, \
-                 `op://vault/item/field`, or `iap://NAME` for a value agent-iap keeps itself \
-                 (`agent-iap secret set NAME`)",
+                 `op://vault/item/field`, `exec:COMMAND ARGS` for a value a command prints, \
+                 or `iap://NAME` for a value agent-iap keeps itself (`agent-iap secret set NAME`)",
                 redact_for_error(reference)
             )
         }
@@ -129,6 +142,170 @@ impl SecretRef {
     pub fn is_inline(&self) -> bool {
         matches!(self, SecretRef::Literal(_))
     }
+}
+
+/// The command and optional `?ttl=SECONDS` of an `exec:` reference.
+fn parse_exec(rest: &str) -> Result<SecretRef> {
+    let (command, ttl) = match rest.rsplit_once("?ttl=") {
+        Some((command, seconds)) => match seconds.parse::<u64>() {
+            Ok(seconds) if seconds > 0 => (command, Some(Duration::from_secs(seconds))),
+            _ => bail!(
+                "`?ttl=` on an `exec:` reference takes a whole number of seconds above zero, \
+                 not `{seconds}`"
+            ),
+        },
+        None => (rest, None),
+    };
+    let argv: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+    if argv.is_empty() {
+        bail!("`exec:` secret reference is missing a command");
+    }
+    Ok(SecretRef::Exec { argv, ttl })
+}
+
+/// How long an `exec:` command may run before it is killed.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Renew an `exec:` value this long before its TTL runs out, or at half the
+/// TTL when that is shorter.
+const EXEC_RENEWAL_MARGIN: Duration = Duration::from_secs(60);
+
+/// After a renewal fails, or an upstream's 401 forced one, the command is not
+/// run again for this long. An agent can make an upstream answer 401 at will,
+/// and each one must not become a process.
+const EXEC_RERUN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// At most this much of a failed command's stderr goes into its error.
+const EXEC_STDERR_LIMIT: usize = 500;
+
+/// When an `exec:` value is next due to be read again.
+#[derive(Default)]
+struct ExecRenewal {
+    due_at: Option<Instant>,
+    rejection_rerun_at: Option<Instant>,
+}
+
+/// Run an `exec:` command and take its stdout as the credential.
+///
+/// No shell and no stdin; the daemon's environment minus `withheld_env`, the
+/// variables the policy itself reads credentials from. Only stderr ever goes
+/// into an error — stdout is the credential, even when the command failed.
+fn run_exec(
+    reference: &str,
+    argv: &[String],
+    timeout: Duration,
+    withheld_env: &[String],
+) -> Result<Secret> {
+    use std::io::Read;
+
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in withheld_env {
+        command.env_remove(name);
+    }
+    let mut child =
+        spawn_op(&mut command).with_context(|| format!("`{reference}` could not be started"))?;
+
+    // Read on threads that report over a channel, so the deadline bounds the
+    // reads too: a background process the command started inherits its pipes
+    // and can hold them open long after the command itself has exited. A
+    // reader still waiting at the deadline is abandoned, not joined.
+    let (stdout_sender, stdout_receiver) = std::sync::mpsc::channel();
+    let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+    let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let read = stdout_pipe.read_to_end(&mut output).map(|_| output);
+        if let Err(std::sync::mpsc::SendError(Ok(mut abandoned))) = stdout_sender.send(read) {
+            abandoned.zeroize();
+        }
+    });
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        stderr_sender
+            .send(stderr_pipe.read_to_end(&mut output).map(|_| output))
+            .ok();
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for `{reference}`"))?
+        {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            bail!("`{reference}` did not finish within {timeout:?} and was killed");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let mut stdout =
+        match stdout_receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(read) => read.with_context(|| format!("reading the output of `{reference}`"))?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => bail!(
+                "`{reference}` did not close its output within {timeout:?}; \
+                 a process it started is still holding it"
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("reading the output of `{reference}` panicked")
+            }
+        };
+    let stderr = stderr_receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
+    if !status.success() {
+        stdout.zeroize();
+        let stderr: String = String::from_utf8_lossy(&stderr)
+            .trim()
+            .chars()
+            .take(EXEC_STDERR_LIMIT)
+            .collect();
+        match stderr.is_empty() {
+            true => bail!("`{reference}` exited with {status} and printed nothing on stderr"),
+            false => bail!("`{reference}` exited with {status}: {stderr}"),
+        }
+    }
+
+    let mut printed = match String::from_utf8(stdout) {
+        Ok(printed) => printed,
+        Err(error) => {
+            error.into_bytes().zeroize();
+            bail!("`{reference}` printed something that is not UTF-8");
+        }
+    };
+    let value = printed.trim_end_matches(['\n', '\r']).to_string();
+    printed.zeroize();
+    if value.is_empty() {
+        bail!("`{reference}` printed nothing on stdout");
+    }
+    Ok(Secret::new(value))
+}
+
+/// The environment variables a policy reads credentials from with `env:`.
+///
+/// Withheld from every `exec:` command, so a CLI run to mint one token is not
+/// also handed every other key the daemon holds.
+pub fn env_credential_names(config: &crate::config::Config) -> Vec<String> {
+    config
+        .secret_refs()
+        .iter()
+        .filter_map(|raw| match SecretRef::parse(raw) {
+            Ok(SecretRef::Env(name)) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A reference rendered for display. Everything but `literal:` is a *pointer*
@@ -292,6 +469,16 @@ pub struct SecretResolver {
     /// machine uses, so every existing caller gets one without being changed —
     /// the path is only named by a test, which must not read the operator's.
     store: crate::store::Store,
+    /// How long an `exec:` command may run.
+    exec_timeout: Duration,
+    /// Variables removed from every `exec:` command's environment. Swapped on
+    /// reload, like `accounts`.
+    withheld_env: RwLock<Vec<String>>,
+    /// When each `exec:` value is next read again, by cache key.
+    exec_renewals: Mutex<HashMap<String, ExecRenewal>>,
+    /// One renewal in flight per `exec:` reference, so a burst of requests that
+    /// all find the value due runs the command once.
+    exec_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// How many secret references are read at the same time.
@@ -385,6 +572,10 @@ impl SecretResolver {
             op_bin: op_bin.into(),
             accounts: RwLock::new(OpAccounts::default()),
             store: crate::store::Store::at(crate::store::Store::default_path()),
+            exec_timeout: EXEC_TIMEOUT,
+            withheld_env: RwLock::new(Vec::new()),
+            exec_renewals: Mutex::new(HashMap::new()),
+            exec_gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -394,6 +585,63 @@ impl SecretResolver {
         SecretResolver::new(config.server.op_binary.clone())
             .with_store(config.server.secret_store_path())
             .with_op_accounts(config.op_accounts())
+            .with_withheld_env(env_credential_names(config))
+    }
+
+    /// Kill an `exec:` command that runs longer than `timeout`.
+    pub fn with_exec_timeout(mut self, timeout: Duration) -> Self {
+        self.exec_timeout = timeout;
+        self
+    }
+
+    /// Remove these variables from every `exec:` command's environment.
+    pub fn with_withheld_env(self, names: Vec<String>) -> Self {
+        self.set_withheld_env(names);
+        self
+    }
+
+    /// Point this resolver at a reloaded policy's `env:` credentials, and hand
+    /// back the ones it had, so a reload that is refused can put them back.
+    pub fn set_withheld_env(&self, names: Vec<String>) -> Vec<String> {
+        std::mem::replace(&mut *self.withheld_env.write(), names)
+    }
+
+    /// Whether an `exec:` value has reached the point where the next `resolve`
+    /// runs its command again. Always false for every other scheme.
+    pub fn is_due(&self, raw: &str) -> bool {
+        self.exec_renewals
+            .lock()
+            .get(&self.key(raw))
+            .and_then(|renewal| renewal.due_at)
+            .is_some_and(|due_at| Instant::now() >= due_at)
+    }
+
+    /// Make the next `resolve` of an `exec:` reference run its command again,
+    /// because an upstream answered 401 to the value it printed.
+    ///
+    /// At most once per `EXEC_RERUN_INTERVAL` per reference: an agent decides
+    /// which paths it calls, and some return 401 for reasons that have nothing
+    /// to do with the token. Every other scheme is left alone — re-reading a
+    /// vault because of an agent's request is the prompt SIRI-205 removed.
+    pub fn expire_rejected(&self, raw: &str) {
+        if !matches!(SecretRef::parse(raw), Ok(SecretRef::Exec { .. })) {
+            return;
+        }
+        let now = Instant::now();
+        let mut renewals = self.exec_renewals.lock();
+        let renewal = renewals.entry(self.key(raw)).or_default();
+        if renewal
+            .rejection_rerun_at
+            .is_some_and(|rerun_at| now < rerun_at + EXEC_RERUN_INTERVAL)
+        {
+            return;
+        }
+        renewal.rejection_rerun_at = Some(now);
+        renewal.due_at = Some(now);
+        tracing::info!(
+            reference = %display_ref(raw),
+            "an upstream rejected this credential; its command runs again on the next request"
+        );
     }
 
     /// Read `op://` references from the accounts `accounts` names.
@@ -462,9 +710,53 @@ impl SecretResolver {
     /// refuses does not also evict a credential the proxy is still serving.
     pub fn refresh(&self, raw: &str) -> Result<Secret> {
         let secret = self.read(raw)?;
-        let key = self.key(raw);
-        self.cache.lock().insert(key, secret.clone());
+        self.remember(raw, secret.clone());
         Ok(secret)
+    }
+
+    /// Cache a value just read, and for an `exec:` one, when to read it again.
+    fn remember(&self, raw: &str, secret: Secret) {
+        let key = self.key(raw);
+        if let Ok(SecretRef::Exec { ttl, .. }) = SecretRef::parse(raw) {
+            let due_at = ttl.map(|ttl| Instant::now() + ttl - EXEC_RENEWAL_MARGIN.min(ttl / 2));
+            self.exec_renewals
+                .lock()
+                .entry(key.clone())
+                .or_default()
+                .due_at = due_at;
+        }
+        self.cache.lock().insert(key, secret);
+    }
+
+    /// Run a due `exec:` command again, once however many callers found it due.
+    ///
+    /// A command that fails leaves `last_good` in place and is not run again
+    /// for `EXEC_RERUN_INTERVAL`: the old token may well still be accepted,
+    /// and a broken `gcloud` should cost one process per interval rather than
+    /// one per request.
+    fn renew(&self, raw: &str, last_good: Secret) -> Secret {
+        let key = self.key(raw);
+        let gate = Arc::clone(self.exec_gates.lock().entry(key.clone()).or_default());
+        let _renewing = gate.lock();
+        if !self.is_due(raw) {
+            return self.cache.lock().get(&key).cloned().unwrap_or(last_good);
+        }
+        match self.read(raw) {
+            Ok(secret) => {
+                self.remember(raw, secret.clone());
+                secret
+            }
+            Err(error) => {
+                tracing::warn!(
+                    reference = %display_ref(raw),
+                    "renewing this credential failed; serving the last value it printed: {error:#}"
+                );
+                if let Some(renewal) = self.exec_renewals.lock().get_mut(&key) {
+                    renewal.due_at = Some(Instant::now() + EXEC_RERUN_INTERVAL);
+                }
+                last_good
+            }
+        }
     }
 
     /// Re-read many references at once, one answer per reference, in the order
@@ -845,11 +1137,15 @@ impl SecretResolver {
     /// one. Blocking: 1Password shells out to `op`.
     pub fn resolve(&self, raw: &str) -> Result<Secret> {
         let key = self.key(raw);
-        if let Some(hit) = self.cache.lock().get(&key) {
-            return Ok(hit.clone());
+        let cached = self.cache.lock().get(&key).cloned();
+        if let Some(hit) = cached {
+            return Ok(match self.is_due(raw) {
+                true => self.renew(raw, hit),
+                false => hit,
+            });
         }
         let secret = self.read(raw)?;
-        self.cache.lock().insert(key, secret.clone());
+        self.remember(raw, secret.clone());
         Ok(secret)
     }
 
@@ -873,6 +1169,12 @@ impl SecretResolver {
             }
             SecretRef::Managed(name) => self.store.get(&name)?,
             SecretRef::Literal(value) => Secret::new(value),
+            SecretRef::Exec { argv, .. } => run_exec(
+                raw.trim(),
+                &argv,
+                self.exec_timeout,
+                &self.withheld_env.read(),
+            )?,
         })
     }
 
@@ -1832,5 +2134,318 @@ mod tests {
             resolver.resolve(raw).unwrap().expose(),
             "op://Private/GitHub/token@my.1password.com"
         );
+    }
+
+    /// `exec:` references: a command whose stdout is the credential.
+    ///
+    /// The one-line commands use `${IFS}` where a space would go, because an
+    /// `exec:` reference is split on whitespace and never handed to a shell —
+    /// so the reference in the test, and the error naming it, stay literals.
+    #[cfg(unix)]
+    mod exec {
+        #![allow(non_snake_case)]
+        use super::*;
+        use std::time::Duration;
+
+        /// A script that prints the contents of `token` and appends a line to
+        /// `runs` each time it runs, failing when `token` is missing.
+        fn token_script(dir: &std::path::Path, pause: &str) -> (String, PathBuf, PathBuf) {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("mint");
+            let token = dir.join("token");
+            let runs = dir.join("runs");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     echo run >> {runs}\n\
+                     sleep {pause}\n\
+                     cat {token} || exit 1\n",
+                    runs = runs.display(),
+                    token = token.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (script.display().to_string(), token, runs)
+        }
+
+        fn run_count(runs: &std::path::Path) -> usize {
+            std::fs::read_to_string(runs)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        }
+
+        #[test]
+        fn test_parse__when_exec_has_a_ttl__should_split_the_command_and_take_the_ttl() {
+            assert_eq!(
+                SecretRef::parse("exec:gcloud auth print-access-token?ttl=3000").unwrap(),
+                SecretRef::Exec {
+                    argv: vec![
+                        "gcloud".to_string(),
+                        "auth".to_string(),
+                        "print-access-token".to_string()
+                    ],
+                    ttl: Some(Duration::from_secs(3000)),
+                }
+            );
+        }
+
+        #[test]
+        fn test_parse__when_exec_has_no_ttl__should_leave_it_unset() {
+            assert_eq!(
+                SecretRef::parse("exec:gh auth token").unwrap(),
+                SecretRef::Exec {
+                    argv: vec!["gh".to_string(), "auth".to_string(), "token".to_string()],
+                    ttl: None,
+                }
+            );
+        }
+
+        #[test]
+        fn test_parse__when_exec_names_no_command__should_refuse_it() {
+            assert_eq!(
+                SecretRef::parse("exec:  ?ttl=60").unwrap_err().to_string(),
+                "`exec:` secret reference is missing a command"
+            );
+        }
+
+        #[test]
+        fn test_parse__when_ttl_is_not_a_positive_number__should_refuse_it() {
+            assert_eq!(
+                SecretRef::parse("exec:gh auth token?ttl=0")
+                    .unwrap_err()
+                    .to_string(),
+                "`?ttl=` on an `exec:` reference takes a whole number of seconds above zero, not `0`"
+            );
+            assert_eq!(
+                SecretRef::parse("exec:gh auth token?ttl=soon")
+                    .unwrap_err()
+                    .to_string(),
+                "`?ttl=` on an `exec:` reference takes a whole number of seconds above zero, not `soon`"
+            );
+        }
+
+        #[test]
+        fn test_resolve__when_the_command_succeeds__should_return_stdout_without_the_trailing_newline(
+        ) {
+            let resolver = SecretResolver::new("op-not-installed");
+            assert_eq!(
+                resolver
+                    .resolve("exec:/bin/echo ya29.token")
+                    .unwrap()
+                    .expose(),
+                "ya29.token"
+            );
+        }
+
+        #[test]
+        fn test_resolve__when_the_command_fails__should_name_stderr_and_never_stdout() {
+            let resolver = SecretResolver::new("op-not-installed");
+            assert_eq!(
+                format!(
+                    "{:#}",
+                    resolver
+                        .resolve("exec:/bin/sh -c echo${IFS}leaked;echo${IFS}reauth${IFS}needed>&2;exit${IFS}3")
+                        .unwrap_err()
+                ),
+                "`exec:/bin/sh -c echo${IFS}leaked;echo${IFS}reauth${IFS}needed>&2;exit${IFS}3` \
+                 exited with exit status: 3: reauth needed"
+            );
+        }
+
+        #[test]
+        fn test_resolve__when_the_command_prints_nothing__should_refuse_the_empty_value() {
+            let resolver = SecretResolver::new("op-not-installed");
+            assert_eq!(
+                format!("{:#}", resolver.resolve("exec:/usr/bin/true").unwrap_err()),
+                "`exec:/usr/bin/true` printed nothing on stdout"
+            );
+        }
+
+        #[test]
+        fn test_resolve__when_the_command_cannot_start__should_say_so() {
+            let resolver = SecretResolver::new("op-not-installed");
+            assert_eq!(
+                format!(
+                    "{:#}",
+                    resolver
+                        .resolve("exec:/nonexistent/agent-iap-minter")
+                        .unwrap_err()
+                ),
+                "`exec:/nonexistent/agent-iap-minter` could not be started: \
+                 No such file or directory (os error 2)"
+            );
+        }
+
+        #[test]
+        fn test_resolve__when_the_command_outlives_the_timeout__should_kill_it_and_fail() {
+            let resolver = SecretResolver::new("op-not-installed")
+                .with_exec_timeout(Duration::from_millis(200));
+            let started = std::time::Instant::now();
+            assert_eq!(
+                format!("{:#}", resolver.resolve("exec:/bin/sleep 5").unwrap_err()),
+                "`exec:/bin/sleep 5` did not finish within 200ms and was killed"
+            );
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+
+        #[test]
+        fn test_resolve__when_a_process_it_started_holds_stdout_open__should_give_up_at_the_timeout(
+        ) {
+            let resolver = SecretResolver::new("op-not-installed")
+                .with_exec_timeout(Duration::from_millis(200));
+            let started = std::time::Instant::now();
+            assert_eq!(
+                format!(
+                    "{:#}",
+                    resolver
+                        .resolve("exec:/bin/sh -c (sleep${IFS}5)&echo${IFS}token")
+                        .unwrap_err()
+                ),
+                "`exec:/bin/sh -c (sleep${IFS}5)&echo${IFS}token` did not close its output \
+                 within 200ms; a process it started is still holding it"
+            );
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+
+        #[test]
+        fn test_resolve__when_the_policy_reads_an_env_credential__should_withhold_it_from_the_command(
+        ) {
+            std::env::set_var("AGENT_IAP_EXEC_WITHHELD", "sk-should-not-leak");
+            std::env::set_var("AGENT_IAP_EXEC_PASSED", "passed-through");
+            let resolver = SecretResolver::new("op-not-installed");
+            resolver.set_withheld_env(vec!["AGENT_IAP_EXEC_WITHHELD".to_string()]);
+            assert_eq!(
+                resolver
+                    .resolve(
+                        "exec:/bin/sh -c echo${IFS}${AGENT_IAP_EXEC_WITHHELD:-withheld},$AGENT_IAP_EXEC_PASSED"
+                    )
+                    .unwrap()
+                    .expose(),
+                "withheld,passed-through"
+            );
+        }
+
+        #[test]
+        fn test_resolve__when_the_ttl_has_not_run_out__should_serve_the_cached_value() {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, token, runs) = token_script(dir.path(), "0");
+            std::fs::write(&token, "v1\n").unwrap();
+            let reference = format!("exec:{script}?ttl=3000");
+            let resolver = SecretResolver::new("op-not-installed");
+
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v1");
+            std::fs::write(&token, "v2\n").unwrap();
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v1");
+            assert_eq!(run_count(&runs), 1);
+        }
+
+        #[test]
+        fn test_resolve__when_the_ttl_runs_out__should_run_the_command_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, token, runs) = token_script(dir.path(), "0");
+            std::fs::write(&token, "v1\n").unwrap();
+            let reference = format!("exec:{script}?ttl=1");
+            let resolver = SecretResolver::new("op-not-installed");
+
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v1");
+            std::fs::write(&token, "v2\n").unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v2");
+            assert_eq!(run_count(&runs), 2);
+        }
+
+        #[test]
+        fn test_resolve__when_a_renewal_fails__should_keep_serving_the_last_good_value() {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, token, _runs) = token_script(dir.path(), "0");
+            std::fs::write(&token, "v1\n").unwrap();
+            let reference = format!("exec:{script}?ttl=1");
+            let resolver = SecretResolver::new("op-not-installed");
+
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v1");
+            std::fs::remove_file(&token).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v1");
+        }
+
+        #[test]
+        fn test_resolve__when_many_callers_find_it_due_at_once__should_run_the_command_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, token, runs) = token_script(dir.path(), "0.3");
+            std::fs::write(&token, "v1\n").unwrap();
+            let reference = format!("exec:{script}?ttl=1");
+            let resolver = SecretResolver::new("op-not-installed");
+
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v1");
+            std::fs::write(&token, "v2\n").unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            let values: Vec<String> = std::thread::scope(|scope| {
+                let callers: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| resolver.resolve(&reference).unwrap().expose().to_string())
+                    })
+                    .collect();
+                callers
+                    .into_iter()
+                    .map(|caller| caller.join().unwrap())
+                    .collect()
+            });
+            assert_eq!(values, vec!["v2".to_string(); 8]);
+            assert_eq!(run_count(&runs), 2);
+        }
+
+        #[test]
+        fn test_expire_rejected__when_called_twice_within_the_interval__should_rerun_the_command_once(
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, token, runs) = token_script(dir.path(), "0");
+            std::fs::write(&token, "v1\n").unwrap();
+            let reference = format!("exec:{script}");
+            let resolver = SecretResolver::new("op-not-installed");
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v1");
+
+            std::fs::write(&token, "v2\n").unwrap();
+            resolver.expire_rejected(&reference);
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v2");
+
+            std::fs::write(&token, "v3\n").unwrap();
+            resolver.expire_rejected(&reference);
+            assert_eq!(resolver.resolve(&reference).unwrap().expose(), "v2");
+            assert_eq!(run_count(&runs), 2);
+        }
+
+        #[test]
+        fn test_expire_rejected__when_the_reference_is_not_exec__should_leave_the_value_cached() {
+            std::env::set_var("AGENT_IAP_EXEC_NOT_EXEC", "v1");
+            let resolver = SecretResolver::new("op-not-installed");
+            assert_eq!(
+                resolver
+                    .resolve("env:AGENT_IAP_EXEC_NOT_EXEC")
+                    .unwrap()
+                    .expose(),
+                "v1"
+            );
+            std::env::set_var("AGENT_IAP_EXEC_NOT_EXEC", "v2");
+            resolver.expire_rejected("env:AGENT_IAP_EXEC_NOT_EXEC");
+            assert_eq!(
+                resolver
+                    .resolve("env:AGENT_IAP_EXEC_NOT_EXEC")
+                    .unwrap()
+                    .expose(),
+                "v1"
+            );
+        }
+
+        #[test]
+        fn test_is_due__when_the_ttl_runs_out__should_report_it_due() {
+            let resolver = SecretResolver::new("op-not-installed");
+            let reference = "exec:/bin/echo v1?ttl=1";
+            resolver.resolve(reference).unwrap();
+            assert!(!resolver.is_due(reference));
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(resolver.is_due(reference));
+        }
     }
 }

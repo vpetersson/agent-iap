@@ -108,6 +108,12 @@ Out of scope — these are documented limitations rather than bugs. README
   desktop can read it and a clipboard manager may keep it. That is deliberate,
   it is announced on the line under the token, and `IAP_NO_CLIPBOARD` or
   `--no-clipboard` turns it off. No upstream credential is ever copied.
+- **`exec:` references run commands as the proxy's user.** Whoever can write
+  the policy file can already make the proxy read any file that user can read,
+  so this does not move the trust boundary, but it does make the policy file
+  something that executes code. An agent, the data plane or the control plane
+  making an `exec:` command run that the policy file does not name *is* in
+  scope.
 - An operator writing a policy that grants more than they meant to, a
   `literal:` secret committed despite the tooling refusing to write one, or a
   host on which the attacker already has the proxy's own user.

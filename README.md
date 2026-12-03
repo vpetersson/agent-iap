@@ -440,6 +440,12 @@ What it does not give you, and you should know before relying on it:
   of being pasted into an agent's environment. Put anything that can spend money,
   or that you would have to rotate in a hurry, in `op://` or a real secret
   manager.
+- **An `exec:` reference renews a short-lived token, not the credential it
+  is minted from.** `gcloud`, `gh` and Vault keep their long-lived credentials
+  in your home directory, readable by anything running as you. The proxy keeps
+  the token off disk and renews it itself, which only helps if the agent runs
+  as a different user
+  ([§ Short-lived tokens](docs/policy-file.md#short-lived-tokens)).
 - Audit hash-chaining detects tampering by anyone who cannot rewrite the whole
   file; it is not an append-only store. Ship the lines somewhere else for that.
 

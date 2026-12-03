@@ -126,7 +126,16 @@ curl -s -H "Authorization: Bearer $TOKEN" localhost:8081/pending
 curl -s -H "Authorization: Bearer $TOKEN" localhost:8081/decide \
      -d '{"verdict":"allow","remember":true}' -H 'content-type: application/json'
 curl -s -X POST -H "Authorization: Bearer $TOKEN" localhost:8081/reload
+curl -s -H "Authorization: Bearer $TOKEN" localhost:8081/credentials/refresh \
+     -d '{"reference":"exec:gcloud auth print-access-token"}' -H 'content-type: application/json'
 ```
+
+`POST /credentials/refresh` re-reads one reference from its source and leaves
+every other one cached: `200` when the new value is in place, `502` with the
+reason when the read failed (the last good value stays), and `404` for a
+reference the loaded policy does not name. That last one is a refusal, not a
+lookup miss. The control plane can renew a credential the policy file already
+points at, and cannot read or run anything the file does not name.
 
 `POST /reload` re-reads the policy file — the scriptable half of
 [§ Reloading](policy-file.md#reloading). It answers `200` with the policy now

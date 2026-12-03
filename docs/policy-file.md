@@ -227,7 +227,9 @@ plane may not share an address; that is rejected at startup.
 ## Where secrets come from
 
 `op://vault/item/field` (1Password CLI), `env:NAME`, `file:/path`,
-`iap://name` (a credential agent-iap keeps itself — see below), and `literal:…`
+`exec:COMMAND ARGS` (what a command prints — see [§ Short-lived
+tokens](#short-lived-tokens)), `iap://name` (a credential agent-iap keeps
+itself — see below), and `literal:…`
 for demos, which the loader warns about and the enrolment commands refuse.
 Everything is resolved at startup, so a locked vault fails the process rather
 than the tenth request. A bare value that is not one of these forms is
@@ -299,6 +301,71 @@ template it will not take — each reference is read on its own instead, so the
 error still names the line of the file to fix rather than leaving you to bisect
 the policy. That fallback is logged at `warn`, because the visible consequence
 of it is more dialogues. It stops at the first refusal too.
+
+### Short-lived tokens
+
+Some credentials are minted by a local tool for an hour and renewed by it:
+`gcloud auth print-access-token`, `gh auth token`, `vault read -field=token …`,
+`az account get-access-token`. `exec:` runs that command and sends what it
+prints:
+
+```toml
+[[upstreams]]
+name = "gce"
+base_url = "https://compute.googleapis.com"
+auth = { type = "bearer", secret = "exec:/opt/homebrew/bin/gcloud auth print-access-token?ttl=3000" }
+
+[[upstreams]]
+name = "vault"
+base_url = "https://vault.example.com"
+auth = { type = "header", header = "X-Vault-Token", secret = "exec:vault print token" }
+
+[[upstreams]]
+name = "gh"
+base_url = "https://api.github.com"
+auth = { type = "bearer", secret = "exec:gh auth token" }
+```
+
+- **What it runs.** The reference is split on whitespace and run directly,
+  never through a shell, so there is no quoting, no `|` and no `$VAR`. If you
+  need any of that, put it in a script and name the script. The command gets
+  no stdin and inherits the daemon's environment, except for the variables the
+  policy itself reads credentials from with `env:`, which are removed so a CLI
+  run to mint one token is not handed every other key. Name the binary by
+  absolute path: a daemon started by launchd or systemd has a short `PATH`.
+- **What it sends.** stdout, minus the trailing newline. A non-zero exit, empty
+  output, or a command still running after 30 seconds fails the reference like
+  a locked vault does: at startup or on a reload, the policy is refused. The
+  error carries the exit status and up to 500 characters of stderr, never
+  stdout.
+- **When it runs again.** With `?ttl=SECONDS`, a minute before the value is
+  that old (or at half the TTL, if that is sooner), on the next request that
+  needs it. Without one, the value is kept until a reload asks for it again,
+  like every other reference. Either way, a `401` from the upstream makes the
+  next request run it again, at most once every 30 seconds per reference,
+  because an agent chooses which paths it calls and some answer `401` for other
+  reasons. Only that one command runs. Nothing else in the policy is re-read,
+  so a policy that also uses `op://` does not trigger a 1Password prompt.
+- **When it fails.** The proxy keeps sending the last value the command
+  printed, logs the failure at `warn` with the stderr, and does not run it
+  again for 30 seconds.
+
+To renew one credential on your own schedule, any kind and not only `exec:`,
+`POST /credentials/refresh` on the control plane re-reads exactly that reference
+([§ Control plane](deployment.md#control-plane)).
+
+**What this is not.** `exec:` runs a command as the daemon's user, so the
+policy file is now something that can run code. That was already effectively
+true, because a policy can point `file:` at anything that user can read. Only
+the policy file and the enrolment commands can set a reference, and nothing an
+agent can reach writes one. The long-lived credential the command mints from
+(`~/.config/gcloud`, `~/.config/gh/hosts.yml`, a Vault token helper's file)
+stays wherever the tool keeps it, readable by anything running as you. Run the
+agent as a different user if that matters. The arguments are not secret: they
+appear in `ps`, in the policy file and on the console, so a credential written
+into one leaks the way `literal:` does. AWS short-lived credentials are not
+covered: `sigv4` takes an access key id and secret, and a session token is not
+supported yet.
 
 ### More than one 1Password account
 

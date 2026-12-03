@@ -108,7 +108,7 @@ enum Command {
         #[arg(long, default_value = init::DEFAULT_AGENT_ID)]
         agent: String,
         /// Credential reference for the starter upstream: `env:NAME`,
-        /// `file:/path`, `op://vault/item/field` or `iap://NAME`. Starter
+        /// `file:/path`, `op://vault/item/field`, `exec:COMMAND` or `iap://NAME`. Starter
         /// template only.
         #[arg(long, value_name = "REF")]
         secret: Option<String>,
