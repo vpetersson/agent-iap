@@ -616,6 +616,7 @@ impl App {
             self.pending = self.state.broker.list();
             self.dismissed
                 .retain(|id| self.pending.iter().any(|view| view.id == *id));
+            self.refresh_dialogue();
             self.raise_dialogue();
             self.clamp_cursors();
             if self
@@ -695,6 +696,17 @@ impl App {
         };
         self.tab = Tab::Approvals;
         self.modal = Some(Modal::Approve(Box::new(Dialogue::new(view.clone()))));
+    }
+
+    /// Bring an open dialogue up to date with the queue it was raised from, so
+    /// how long it has waited and how many requests it answers are what is
+    /// true now rather than what was true when it opened.
+    fn refresh_dialogue(&mut self) {
+        if let Some(Modal::Approve(dialogue)) = &mut self.modal {
+            if let Some(view) = self.pending.iter().find(|view| view.id == dialogue.view.id) {
+                dialogue.refresh(view);
+            }
+        }
     }
 
     fn rows(&self) -> usize {
@@ -1905,7 +1917,7 @@ impl App {
                         let until = match ttl {
                             Some(ttl) => format!(
                                 "until {}",
-                                (chrono::Utc::now() + ttl).format("%H:%M on %-d %b")
+                                approve::wall_clock(chrono::Utc::now() + ttl, "%H:%M on %-d %b")
                             ),
                             None => "from now on".to_string(),
                         };
@@ -2410,7 +2422,10 @@ fn draw_pending(
         .iter()
         .map(|view| {
             let mut spans = vec![Span::styled(
-                format!("{:>4}s ", view.waited_ms / 1000),
+                format!(
+                    "{:>7} ",
+                    approve::waited(chrono::TimeDelta::milliseconds(view.waited_ms as i64))
+                ),
                 Style::default().fg(Color::DarkGray),
             )];
             // How many requests this one answer frees. Loud, because it is the
@@ -2509,7 +2524,14 @@ fn draw_request(
         field("target", &view.request.target),
         field("method", &view.request.method),
         field("path", &view.request.path),
-        field("waiting", &format!("{}s", view.waited_ms / 1000)),
+        field(
+            "asked",
+            &approve::wall_clock(view.asked_at, "%H:%M:%S on %-d %b"),
+        ),
+        field(
+            "waiting",
+            &approve::waited(chrono::Utc::now() - view.asked_at),
+        ),
     ];
     if let Some(rule) = &view.asked_by {
         lines.push(field("rule", &format!("#{} {}", rule.index, rule.label)));
@@ -3536,6 +3558,7 @@ action = "ask"
             request: AccessRequest::http("claude-code", "github", "POST", "/repos/acme/api/issues"),
             summary: "github POST /repos/acme/api/issues".into(),
             waited_ms: 4_000,
+            asked_at: chrono::Utc::now() - chrono::TimeDelta::seconds(4),
             newest_ms: 4_000,
             waiting: 1,
             agent_name: "Claude Code".into(),
@@ -3603,6 +3626,48 @@ action = "ask"
         ] {
             assert!(
                 rendered.contains(expected),
+                "dialogue did not render `{expected}`:\n{rendered}"
+            );
+        }
+    }
+
+    /// The dialogue stays up for as long as nobody answers it, so what it says
+    /// about the wait has to keep up with the queue. It used to be a copy of
+    /// the queue taken when it opened: `waiting 0s` ten minutes on, and one
+    /// request after the agent had retried twice.
+    #[tokio::test]
+    async fn an_open_dialogue_keeps_counting_while_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_for_test(dir.path());
+        let opened = PendingView {
+            waited_ms: 0,
+            asked_at: chrono::Utc::now(),
+            ..waiting()
+        };
+        app.pending = vec![opened.clone()];
+        app.raise_dialogue();
+        assert!(render(&mut app, 120, 34).contains("waiting 0s"));
+
+        // Eleven minutes on, by the queue's reckoning, and two retries later.
+        let later = PendingView {
+            waited_ms: 702_000,
+            asked_at: chrono::Utc::now() - chrono::TimeDelta::seconds(702),
+            waiting: 3,
+            ..opened
+        };
+        app.pending = vec![later.clone()];
+        app.refresh_dialogue();
+        app.raise_dialogue();
+
+        let rendered = render(&mut app, 120, 34);
+        println!("{rendered}");
+        for expected in [
+            format!("asked {}", approve::wall_clock(later.asked_at, "%H:%M:%S")),
+            "waiting 11m".to_string(),
+            "3 identical requests are waiting".to_string(),
+        ] {
+            assert!(
+                rendered.contains(&expected),
                 "dialogue did not render `{expected}`:\n{rendered}"
             );
         }
