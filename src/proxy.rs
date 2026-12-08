@@ -134,7 +134,7 @@ async fn proxy(
     request: Request,
 ) -> Result<Response, Box<Rejection>> {
     let started = Instant::now();
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let method = parts.method.clone();
     let full_path = parts.uri.path().to_string();
     let query = parts.uri.query().map(str::to_string);
@@ -151,11 +151,13 @@ async fn proxy(
         Rejection::new(
             StatusCode::UNAUTHORIZED,
             "missing_credentials",
-            "no agent token — send `Authorization: Bearer <iap-token>` or `X-IAP-Token`, \
-             then `GET /` for what this proxy is and how to call it",
+            "no agent token — send `Authorization: Bearer <iap-token>`, `X-IAP-Token` or \
+             `x-api-key`, then `GET /` for what this proxy is and how to call it",
         )
         .with_record(record)
     })?;
+
+    strip_presented_token(&mut parts.headers, &token);
 
     // Whichever credential arrived, it resolves to one agent. A workload token
     // also says what this run is for, which is checked below against the request.
@@ -302,39 +304,36 @@ async fn proxy(
     *outbound.headers_mut() = forwarded_request_headers(&parts.headers, upstream);
     *outbound.body_mut() = Some(reqwest::Body::from(body_bytes));
 
-    state
-        .injector
-        .apply(&upstream.name, &upstream.auth, &mut outbound)
+    // The credential goes on inside `pool::send`, which for an upstream with a
+    // `pool` also picks which one and moves past a key the upstream refused.
+    let sent = crate::pool::send(&state, upstream, outbound)
         .await
         .map_err(|error| {
             let mut record = record.clone();
-            record.error = Some(error.to_string());
-            Rejection::new(
-                StatusCode::BAD_GATEWAY,
-                "credential_error",
-                format!("could not resolve the credential for `{}`", upstream.name),
-            )
-            .with_record(record)
+            let rejection = match error {
+                crate::pool::SendError::Credential(error) => {
+                    record.error = Some(error.to_string());
+                    Rejection::new(
+                        StatusCode::BAD_GATEWAY,
+                        "credential_error",
+                        format!("could not resolve the credential for `{}`", upstream.name),
+                    )
+                }
+                crate::pool::SendError::Upstream(error) => {
+                    record.error = Some(describe_upstream_error(&error));
+                    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+                    Rejection::new(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_error",
+                        format!("upstream `{}` did not answer", upstream.name),
+                    )
+                }
+            };
+            rejection.with_record(record)
         })?;
-
-    let response = state.http().execute(outbound).await.map_err(|error| {
-        let mut record = record.clone();
-        record.error = Some(describe_upstream_error(&error));
-        record.duration_ms = Some(started.elapsed().as_millis() as u64);
-        Rejection::new(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            format!("upstream `{}` did not answer", upstream.name),
-        )
-        .with_record(record)
-    })?;
-
-    // A minted token the upstream just rejected is worth nothing; drop it so the
-    // next request mints a fresh one rather than repeating the 401 until expiry.
-    // Which answers mean that is the injector's to decide, not this surface's.
-    state
-        .injector
-        .note_upstream_status(&upstream.name, response.status(), &upstream.auth);
+    let response = sent.response;
+    record.credential = sent.credential;
+    record.set_aside = sent.set_aside;
 
     // Recorded at response headers, so streamed (SSE) responses are logged when
     // they start rather than being buffered until they finish.
@@ -379,11 +378,26 @@ fn reachable_hint(state: &AppState, agent: &crate::config::AgentConfig) -> Strin
     }
 }
 
+/// The agent's token, from the first of `X-IAP-Token`, `Authorization`, and
+/// `x-api-key`.
+///
+/// `x-api-key` is last and only read when neither of the others is there: it
+/// is how Anthropic's SDKs and Claude Code send `ANTHROPIC_API_KEY`, so an
+/// agent pointed at this proxy with its IAP token in that variable is
+/// recognised rather than refused as anonymous. [`strip_presented_token`]
+/// then keeps it from travelling on.
 pub(crate) fn extract_token(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers.get("x-iap-token").and_then(|v| v.to_str().ok()) {
         return Some(value.trim().to_string());
     }
-    let authorization = headers.get("authorization")?.to_str().ok()?;
+    let Some(authorization) = headers.get("authorization") else {
+        return headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+    };
+    let authorization = authorization.to_str().ok()?;
     if let Some(token) = basic_password(authorization) {
         return Some(token);
     }
@@ -392,6 +406,22 @@ pub(crate) fn extract_token(headers: &HeaderMap) -> Option<String> {
         .or_else(|| authorization.strip_prefix("bearer "))
         .unwrap_or(authorization);
     Some(token.trim().to_string())
+}
+
+/// Drop an `x-api-key` that carried the agent's own token.
+///
+/// `Authorization` and `X-IAP-Token` are never forwarded; `x-api-key` cannot
+/// be dropped wholesale the same way, because a pass-through upstream may
+/// take one the agent legitimately holds. What can be said is that the IAP
+/// token buys nothing upstream and is not the upstream's to see.
+pub(crate) fn strip_presented_token(headers: &mut HeaderMap, token: &str) {
+    if headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == token)
+    {
+        headers.remove("x-api-key");
+    }
 }
 
 /// The token in `Authorization: Basic base64(<anything>:<token>)`, which is
@@ -708,6 +738,7 @@ mod tests {
             headers: Default::default(),
             verify_path: None,
             op_account: None,
+            pool: vec![],
         };
         let forwarded = forwarded_request_headers(
             &headers(&[
@@ -738,6 +769,7 @@ mod tests {
             headers: Default::default(),
             verify_path: None,
             op_account: None,
+            pool: vec![],
         };
 
         // The agent said who it was, so the upstream hears both.

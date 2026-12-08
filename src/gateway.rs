@@ -639,34 +639,29 @@ async fn request(state: &AppState, caller: &Caller, arguments: &Value) -> Result
         *outbound.body_mut() = Some(reqwest::Body::from(bytes));
     }
 
-    state
-        .injector
-        .apply(&upstream.name, &upstream.auth, &mut outbound)
+    let sent = crate::pool::send(state, &upstream, outbound)
         .await
         .map_err(|error| {
             let mut record = record.clone();
             record.event = "error".into();
-            record.error = Some(error.to_string());
-            state.audit.write_best_effort(record);
-            format!("could not resolve the credential for `{}`", upstream.name)
+            match error {
+                crate::pool::SendError::Credential(error) => {
+                    record.error = Some(error.to_string());
+                    state.audit.write_best_effort(record);
+                    format!("could not resolve the credential for `{}`", upstream.name)
+                }
+                crate::pool::SendError::Upstream(error) => {
+                    record.error = Some(crate::proxy::describe_upstream_error(&error));
+                    record.duration_ms = Some(started.elapsed().as_millis() as u64);
+                    state.audit.write_best_effort(record);
+                    format!("upstream `{}` did not answer", upstream.name)
+                }
+            }
         })?;
-
-    let response = state.http().execute(outbound).await.map_err(|error| {
-        let mut record = record.clone();
-        record.event = "error".into();
-        record.error = Some(crate::proxy::describe_upstream_error(&error));
-        record.duration_ms = Some(started.elapsed().as_millis() as u64);
-        state.audit.write_best_effort(record);
-        format!("upstream `{}` did not answer", upstream.name)
-    })?;
-
+    let response = sent.response;
+    record.credential = sent.credential;
+    record.set_aside = sent.set_aside;
     let status = response.status();
-    // Same question as the proxy asks, answered by the same function: a token
-    // the upstream rejected is worth nothing, and a caller the upstream refused
-    // says nothing about the token.
-    state
-        .injector
-        .note_upstream_status(&upstream.name, status, &upstream.auth);
 
     let headers = readable_headers(response.headers());
     let (bytes, truncated) = read_capped(response, state.config().server.max_body_bytes).await?;

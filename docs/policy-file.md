@@ -83,6 +83,77 @@ through as the API's own answer. This is the line `verify` draws too, and it is
 why walking a list of resources you turn out not to have rights to costs no
 token mints at all.
 
+## Several credentials for one service
+
+An upstream can hold more than one credential and take them in turn. `pool`
+lists further secret references that stand in for `auth.secret`; the scheme,
+the header and any `prefix` are written once and apply to all of them.
+
+```toml
+[[upstreams]]
+name = "anthropic"
+base_url = "https://api.anthropic.com"
+auth = { type = "header", header = "x-api-key", secret = "op://AI/Anthropic A/credential" }
+headers = { "anthropic-version" = "2023-06-01" }
+pool = [
+  "op://AI/Anthropic B/credential",
+  "op://AI/Anthropic C/credential",
+]
+```
+
+What a request does with it:
+
+- **It starts on the next credential in rotation.** Three credentials and six
+  requests is `A B C A B C`, across every agent and both the HTTP proxy and the
+  MCP gateway's `iap_request` — one rotation per upstream.
+- **A `429` sets that credential aside, and the same request goes out again on
+  the next one.** It rests for the upstream's `retry-after`, or 30 seconds when
+  there is none, capped at 10 minutes. The agent sees the answer from the key
+  that worked, not the 429.
+- **A `401` sets it aside for 5 minutes** — the key was revoked or mistyped,
+  and spending a round trip on it every turn of the rotation helps nobody. It
+  comes back by itself, so a key rotated behind an unchanged reference recovers
+  after the next reload without anyone touching the pool.
+- **Nothing else does.** A `403` is as often about the resource as about the
+  key, and a `5xx` — Anthropic's `529 overloaded` included — is the service;
+  moving it onto the next key would only spend that one too.
+- **When every credential is resting, the request still goes out**, on the one
+  due back soonest, and each is tried at most once. The proxy does not refuse on
+  the upstream's behalf, and an exhausted pool answers with the upstream's own
+  status.
+- **The audit log names the credential, by index.** `credential` is `0` for
+  `auth`, `n` for `pool[n-1]`; `set_aside` lists the ones a request tried first
+  and moved past, with the status that moved it. Never the reference, never the
+  value. See [the audit log](audit-log.md).
+
+Only schemes that attach one long-lived secret can pool: `bearer`, `header`,
+`query`, and `basic` with a plain `username`. The minting schemes, `aws_sigv4`,
+and `basic` whose user field is the credential are refused when the file
+loads, as is the same reference named twice — a pool that the scheme cannot
+carry would otherwise run every request on `auth` while the file read as if the
+load were spread. Every member is resolved at startup and on every reload like
+any other reference, and `agent-iap upstream verify` probes each of them, so a
+dead key shows up as a failed line rather than as one request in N paying a
+retry.
+
+The rotation is process state. It starts over on restart, and on a reload that
+changes the pool's size; a key's rest is not remembered across either.
+
+```bash
+agent-iap upstream pool add anthropic "op://AI/Anthropic D/credential"
+agent-iap upstream pool rm  anthropic "op://AI/Anthropic B/credential"
+agent-iap upstream verify anthropic
+```
+
+`pool add` and `pool rm` edit `pool` in place and validate the file before
+writing it, like every other enrolment command. `upstream edit` leaves `pool`
+alone; change `auth.secret` there.
+
+Pool credentials you are entitled to use together — keys for separate
+workspaces or organisations you run. It is not a way to share one person's
+consumer subscription between agents, or to stack several of them, which the
+vendor's terms usually forbid; see [§ Claude Code](agents.md#claude-code).
+
 ## Service accounts (Google, and anything else doing RFC 7523)
 
 Google does not want you sending a service-account key to an API. It wants a

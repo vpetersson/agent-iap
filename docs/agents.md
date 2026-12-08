@@ -285,6 +285,65 @@ proxy. Without that, an agent told only that it holds no credential concludes
 it has none — and looking for one in its own configuration is, rightly, what an
 agent's credential-exploration guard stops.
 
+## Claude Code
+
+Claude Code talks to the Anthropic API through `ANTHROPIC_BASE_URL`, so
+pointing it at the proxy is two environment variables. The agent's IAP token
+goes where the API key would:
+
+```bash
+export ANTHROPIC_BASE_URL=http://iap.internal:8080/anthropic
+export ANTHROPIC_AUTH_TOKEN=iap_...                 # sent as Authorization: Bearer
+# or: export ANTHROPIC_API_KEY=iap_...             # sent as x-api-key
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1  # telemetry and updates are not the proxy's
+```
+
+Either spelling is recognised. `x-api-key` is read as the agent's token only
+when neither `Authorization` nor `X-IAP-Token` is present, and an `x-api-key`
+that carried the token is dropped before the request leaves — the upstream sees
+the real key the proxy attached and nothing else. `ANTHROPIC_AUTH_TOKEN` is the
+quieter of the two: interactive Claude Code asks before it uses an
+`ANTHROPIC_API_KEY` it did not see you log in with.
+
+The upstream is the ordinary Anthropic one, and the calls Claude Code makes are
+`POST /v1/messages` and `POST /v1/messages/count_tokens`, both with a
+`?beta=true` query that the ACL does not look at.
+`agent-iap init --template starter` writes the upstream and this rule; for an
+existing file it is:
+
+```toml
+[[acl]]
+name = "claude-code"
+agent = "claude-code"
+target = "anthropic"
+methods = ["POST"]
+paths = ["/v1/messages", "/v1/messages/count_tokens"]
+action = "allow"
+```
+
+With that, every agent on the VLAN runs Claude Code holding only its own
+token: the API key lives in the proxy, each call is attributed to the agent that
+made it, and revoking one agent rotates nothing. To spread the load over more
+than one API key, give the upstream a `pool`
+([§ Several credentials for one service](policy-file.md#several-credentials-for-one-service)):
+each request takes the next key, and a key that is rate limited is moved past
+without Claude Code seeing the 429.
+
+What this does not do:
+
+- **It fronts API keys, not claude.ai logins.** A Claude Pro or Max
+  subscription is one person's account; putting its OAuth token behind a proxy
+  that several agents share, or rotating over several people's subscriptions,
+  is account sharing under Anthropic's consumer terms. Use API keys from the
+  Console — one organisation's, or one per workspace or organisation you run.
+- **Pooling keys from one organisation does not raise its rate limit.**
+  Anthropic's limits are per organisation; N keys in the same one share it.
+  Within one organisation a pool buys key-level isolation and failover on a
+  revoked key, not throughput.
+- **No spend cap per agent.** The ACL cannot tell a cheap `/v1/messages` from an
+  expensive one, and the proxy does not count tokens; use per-workspace limits
+  in the Anthropic Console, one key per workspace, for that.
+
 ## Git
 
 Git is a program rather than an SDK with a base URL, so it is pointed at the

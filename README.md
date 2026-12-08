@@ -431,6 +431,10 @@ What it does not give you, and you should know before relying on it:
   clock.** A call admitted inside the window runs to completion after it shuts,
   and a host clock that is wrong opens the window at the wrong time
   ([§ Time-bound rules](docs/enrolling.md#time-bound-rules)).
+- **A credential `pool` spreads calls; it does not raise anyone's limit.** Keys
+  from one vendor account usually share that account's quota, and pooling
+  somebody's consumer subscription is usually against the vendor's terms
+  ([§ Claude Code](docs/agents.md#claude-code)).
 - **Response bodies are not inspected.** Nothing here stops an upstream from
   returning data the agent should not have.
 - **`iap://` is a place to keep a credential, not a way to protect one.** The
