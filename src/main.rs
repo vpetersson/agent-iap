@@ -560,6 +560,14 @@ enum UpstreamCommand {
         #[arg(long, value_name = "SECS", default_value_t = 10)]
         timeout: u64,
     },
+    /// More credentials for one service, taken in turn.
+    ///
+    /// Each request goes out on the next credential in the pool; one the
+    /// upstream answers with 429 or 401 is set aside for a while and the
+    /// request is sent again on the next. Pool members are attached exactly
+    /// like `auth.secret` — same scheme, header and prefix.
+    #[command(subcommand)]
+    Pool(PoolCommand),
     /// Remove a service, and stop injecting its credential.
     #[command(alias = "remove")]
     Rm {
@@ -572,6 +580,29 @@ enum UpstreamCommand {
         /// naming it makes the removal a refusal rather than a broken file.
         #[arg(long)]
         prune: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PoolCommand {
+    /// Add a credential reference to an upstream's pool.
+    Add {
+        /// Name of the `[[upstreams]]` entry.
+        name: String,
+        /// A credential *reference*: `op://…`, `env:…`, `file:…` or `iap://…`.
+        reference: String,
+        #[command(flatten)]
+        config: ConfigArg,
+    },
+    /// Take a credential reference out of an upstream's pool.
+    #[command(alias = "remove")]
+    Rm {
+        /// Name of the `[[upstreams]]` entry.
+        name: String,
+        /// The reference exactly as the pool holds it.
+        reference: String,
+        #[command(flatten)]
+        config: ConfigArg,
     },
 }
 
@@ -1220,6 +1251,34 @@ fn main() -> Result<()> {
             path,
             timeout,
         }) => verify_upstreams(&config.config, name.as_deref(), path, timeout),
+        Command::Upstream(UpstreamCommand::Pool(PoolCommand::Add {
+            name,
+            reference,
+            config,
+        })) => {
+            let size = enroll::pool_add(&config.config, &name, &reference)?;
+            println!(
+                "Upstream `{name}` now rotates over {size} credentials in {}.",
+                config.config.display()
+            );
+            println!("Check that the new one is accepted: agent-iap upstream verify {name}");
+            reload_notice("the running proxy rotates over the credentials it already resolved");
+            Ok(())
+        }
+        Command::Upstream(UpstreamCommand::Pool(PoolCommand::Rm {
+            name,
+            reference,
+            config,
+        })) => {
+            let size = enroll::pool_remove(&config.config, &name, &reference)?;
+            println!(
+                "Upstream `{name}` now rotates over {size} credential{} in {}.",
+                if size == 1 { "" } else { "s" },
+                config.config.display()
+            );
+            reload_notice("the running proxy still rotates over the credential you removed");
+            Ok(())
+        }
         Command::Upstream(UpstreamCommand::Rm {
             name,
             config,
@@ -1831,7 +1890,7 @@ fn managed_references(config_path: &Path) -> std::collections::BTreeMap<String, 
         }
     };
     for upstream in &config.upstreams {
-        for reference in upstream.auth.secret_refs() {
+        for reference in upstream.secret_refs() {
             note(reference, format!("upstream `{}`", upstream.name));
         }
     }

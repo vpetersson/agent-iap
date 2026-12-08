@@ -371,41 +371,49 @@ async fn probe_upstream(
         http.clone(),
         options.audit.as_ref().map(Arc::clone),
     );
-    match injector
-        .apply(&upstream.name, &upstream.auth, &mut request)
-        .await
-    {
-        Ok(()) => report.passed(
-            CREDENTIAL,
-            describe_auth(&upstream.auth) + &read_from(resolver, &upstream.auth.secret_refs()),
-        ),
-        Err(error) => {
-            report.noted(
+    // Every credential of a pool is probed, not the first: a pool is load
+    // spread over N keys, and one dead key in it is a request in N that pays
+    // a round trip to find that out.
+    let count = upstream.credential_count();
+    for index in 0..count {
+        let auth = upstream.credential(index);
+        let which = match count {
+            1 => String::new(),
+            _ if index == 0 => format!("[auth, 1 of {count}] "),
+            _ => format!("[pool[{}], {} of {count}] ", index - 1, index + 1),
+        };
+        let Some(mut request) = request.try_clone() else {
+            break;
+        };
+        match injector.apply(&upstream.name, &auth, &mut request).await {
+            Ok(()) => report.passed(
                 CREDENTIAL,
-                Outcome::Failed,
-                "cannot resolve",
-                format!("{error:#}"),
-            );
-            http_policy(config, &upstream.name, &mut report);
-            return report;
+                which.clone() + &describe_auth(&auth) + &read_from(resolver, &auth.secret_refs()),
+            ),
+            Err(error) => {
+                report.noted(
+                    CREDENTIAL,
+                    Outcome::Failed,
+                    "cannot resolve",
+                    which + &format!("{error:#}"),
+                );
+                continue;
+            }
         }
-    }
 
-    let started = Instant::now();
-    match http.execute(request).await {
-        Ok(response) if matches!(upstream.auth, AuthConfig::AwsSigv4 { .. }) => {
-            let status = response.status();
-            let elapsed = started.elapsed();
-            let fallback = classify(&response, elapsed, aim);
-            let body = response.text().await.unwrap_or_default();
-            let (outcome, brief, detail) = classify_s3(status, &body, elapsed).unwrap_or(fallback);
-            report.noted(REACH, outcome, brief, detail);
-        }
-        Ok(response) => {
-            let (outcome, brief, detail) = classify(&response, started.elapsed(), aim);
-            report.noted(REACH, outcome, brief, detail);
-        }
-        Err(error) => report.noted(REACH, Outcome::Failed, "unreachable", describe(&error)),
+        let started = Instant::now();
+        let (outcome, brief, detail) = match http.execute(request).await {
+            Ok(response) if matches!(upstream.auth, AuthConfig::AwsSigv4 { .. }) => {
+                let status = response.status();
+                let elapsed = started.elapsed();
+                let fallback = classify(&response, elapsed, aim);
+                let body = response.text().await.unwrap_or_default();
+                classify_s3(status, &body, elapsed).unwrap_or(fallback)
+            }
+            Ok(response) => classify(&response, started.elapsed(), aim),
+            Err(error) => (Outcome::Failed, "unreachable", describe(&error)),
+        };
+        report.noted(REACH, outcome, brief, which + &detail);
     }
 
     http_policy(config, &upstream.name, &mut report);

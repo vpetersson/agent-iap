@@ -34,6 +34,8 @@ pub struct AppState {
     pub acl: Acl,
     pub audit: Arc<AuditLog>,
     pub injector: CredentialInjector,
+    /// Where each pooled upstream's rotation stands — see `pool`.
+    pub rotation: crate::pool::Rotation,
     pub broker: Arc<ApprovalBroker>,
     /// Rebuilt when the upstream timeouts change, which are baked into a client
     /// rather than read per request. Cloning one is an `Arc` bump.
@@ -221,6 +223,7 @@ impl AppState {
             acl,
             audit,
             injector,
+            rotation: Default::default(),
             broker,
             http: RwLock::new(http),
             resolver,

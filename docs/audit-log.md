@@ -17,6 +17,13 @@ call made with a bare agent token, which is how a log shows how much of its
 traffic still runs on a standing grant. Minting, renewing and revoking are
 `kind: "identity"` records of their own.
 
+`credential` and `set_aside` appear only for an upstream with a `pool`:
+`credential` is which of its credentials carried the call — `0` for `auth`,
+`n` for `pool[n-1]` — and `set_aside` is the ones the same request tried first
+and moved past, as `[index, status]`. An index rather than the reference, so the
+log says which key to look at without saying where keys live
+([§ Several credentials for one service](policy-file.md#several-credentials-for-one-service)).
+
 The line to alert on is `rule: "<workload-token-replayed>"` — a token presented
 after it had been renewed away from. It names the agent and the lineage that was
 revoked because of it, and it means either a workload racing its own renewal or

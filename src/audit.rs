@@ -52,6 +52,14 @@ pub struct AuditRecord {
     pub client: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Which of a pooled upstream's credentials the request went out on: `0`
+    /// is `auth`, `n` is `pool[n-1]`. An index, never the reference — it says
+    /// which key to go and look at without the log naming where keys live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<usize>,
+    /// Credentials this request tried first and set aside, as `[index, status]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_aside: Vec<(usize, u16)>,
     /// Anything scheme-specific: redacted headers, truncated bodies, JSON-RPC ids.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,

@@ -437,9 +437,8 @@ fn upstream_row(upstream: &UpstreamConfig, scope: Option<&Scope>) -> UpstreamRow
     UpstreamRow {
         name: upstream.name.clone(),
         base_url: upstream.base_url.clone(),
-        auth: upstream.auth.describe(),
+        auth: upstream.describe_auth(),
         credentials: upstream
-            .auth
             .secret_refs()
             .into_iter()
             .map(display_ref)
@@ -554,6 +553,13 @@ fn credential_sites_scoped(
         }
         for (field, reference) in upstream.auth.secret_fields() {
             push(format!("upstream {}", upstream.name), field, reference);
+        }
+        for (index, reference) in upstream.pool.iter().enumerate() {
+            push(
+                format!("upstream {}", upstream.name),
+                &format!("pool[{index}]"),
+                reference,
+            );
         }
     }
 

@@ -106,6 +106,7 @@ pub mod init;
 pub mod list;
 pub mod mcp;
 pub mod paths;
+pub mod pool;
 pub mod profiles;
 pub mod proxy;
 pub mod reload;

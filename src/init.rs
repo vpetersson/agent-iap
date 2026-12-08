@@ -338,6 +338,9 @@ name = "anthropic"
 base_url = "https://api.anthropic.com"
 auth = {{ type = "header", header = "x-api-key", secret = "{secret}" }}
 headers = {{ "anthropic-version" = "2023-06-01" }}
+# More API keys for the same service, taken in turn; a rate-limited one is
+# moved past. See docs/policy-file.md § Several credentials for one service.
+# pool = ["op://Private/Anthropic API 2/credential"]
 
 # Other schemes, for the upstreams you add next:
 #   auth = {{ type = "bearer", secret = "op://Private/GitHub/token" }}

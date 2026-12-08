@@ -428,6 +428,53 @@ pub struct UpstreamConfig {
     /// `[secrets] op_account`.
     #[serde(default)]
     pub op_account: Option<String>,
+    /// More credentials for the same service, attached the same way as
+    /// `auth.secret`: several API keys for one vendor, taken in turn.
+    ///
+    /// Each entry is a secret *reference* that stands in for `auth.secret`, so
+    /// the scheme, header and prefix stay written once. A request takes the
+    /// next credential in rotation; one the upstream answers with `429` or
+    /// `401` is set aside for a while and the same request is retried with the
+    /// next. Only the schemes that attach one long-lived secret can pool —
+    /// see `AuthConfig::with_secret`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pool: Vec<String>,
+}
+
+impl UpstreamConfig {
+    /// How many credentials this upstream rotates through: `auth` plus `pool`.
+    pub fn credential_count(&self) -> usize {
+        1 + self.pool.len()
+    }
+
+    /// Credential `index` of [`credential_count`](Self::credential_count):
+    /// `0` is `auth` as written, every later one is `auth` carrying a
+    /// `pool` reference instead of its own `secret`.
+    pub fn credential(&self, index: usize) -> std::borrow::Cow<'_, AuthConfig> {
+        match index.checked_sub(1).and_then(|i| self.pool.get(i)) {
+            Some(reference) => std::borrow::Cow::Owned(
+                self.auth
+                    .with_secret(reference)
+                    .unwrap_or_else(|| self.auth.clone()),
+            ),
+            None => std::borrow::Cow::Borrowed(&self.auth),
+        }
+    }
+
+    /// Every reference this upstream reads: the credential's, then the pool's.
+    pub fn secret_refs(&self) -> Vec<&str> {
+        let mut refs = self.auth.secret_refs();
+        refs.extend(self.pool.iter().map(String::as_str));
+        refs
+    }
+
+    /// `auth.describe()`, plus how many credentials it rotates through.
+    pub fn describe_auth(&self) -> String {
+        match self.pool.len() {
+            0 => self.auth.describe(),
+            n => format!("{} (pool of {})", self.auth.describe(), n + 1),
+        }
+    }
 }
 
 /// Credential injection. Covers the schemes real APIs and MCP servers actually use.
@@ -634,6 +681,28 @@ impl AuthConfig {
             ),
             other => other.scheme().to_string(),
         }
+    }
+
+    /// The same scheme carrying a different `secret` — a member of an
+    /// upstream's `pool`. `None` for the schemes that cannot pool: the minting
+    /// ones (a client secret is not what goes on the wire, and two of them
+    /// would share one cached token), SigV4 (a secret key is one half of a
+    /// pair whose other half is the key id), and `basic` whose user field is
+    /// the credential (its `secret` is a scheme constant).
+    pub fn with_secret(&self, reference: &str) -> Option<AuthConfig> {
+        let mut member = self.clone();
+        match &mut member {
+            AuthConfig::Bearer { secret }
+            | AuthConfig::Header { secret, .. }
+            | AuthConfig::Query { secret, .. }
+            | AuthConfig::Basic {
+                username_secret: None,
+                secret,
+                ..
+            } => *secret = reference.to_string(),
+            _ => return None,
+        }
+        Some(member)
     }
 
     /// True for schemes where the proxy mints a short-lived token of its own
@@ -973,6 +1042,7 @@ impl Config {
             url::Url::parse(&upstream.base_url)
                 .with_context(|| format!("upstream `{}`: base_url", upstream.name))?;
             check_auth(&upstream.auth, &format!("upstream `{}`", upstream.name))?;
+            check_pool(upstream)?;
         }
         for server in &self.mcp_servers {
             if !targets.insert(server.name.clone()) {
@@ -1062,7 +1132,7 @@ impl Config {
             }
         }
         for upstream in &self.upstreams {
-            for reference in upstream.auth.secret_refs() {
+            for reference in upstream.secret_refs() {
                 sites.push((
                     format!("upstream `{}`", upstream.name),
                     reference,
@@ -1211,6 +1281,40 @@ pub fn sigv4_key_id_ref(access_key_id: &str) -> Option<&str> {
         Ok(SecretRef::Literal(_)) | Err(_) => None,
         Ok(_) => Some(access_key_id),
     }
+}
+
+/// A pool is refused where it is typed rather than ignored on the first call:
+/// a scheme that cannot carry it would otherwise send every request on `auth`
+/// alone while the file reads as if load were spread over N credentials.
+fn check_pool(upstream: &UpstreamConfig) -> Result<()> {
+    if upstream.pool.is_empty() {
+        return Ok(());
+    }
+    let label = format!("upstream `{}`", upstream.name);
+    if upstream.auth.with_secret("env:_").is_none() {
+        bail!(
+            "{label}: `pool` needs an `auth` that attaches one secret — `bearer`, `header`, \
+             `query`, or `basic` with a plain `username` — not `{}`",
+            upstream.auth.scheme()
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for reference in upstream.secret_refs() {
+        if !seen.insert(reference.trim()) {
+            bail!(
+                "{label}: `{}` appears twice among `auth.secret` and `pool` — the same \
+                 credential twice is not two credentials",
+                crate::secrets::display_ref(reference)
+            );
+        }
+    }
+    for (index, _) in upstream.pool.iter().enumerate() {
+        check_auth(
+            &upstream.credential(index + 1),
+            &format!("{label}: pool[{index}]"),
+        )?;
+    }
+    Ok(())
 }
 
 fn check_auth(auth: &AuthConfig, label: &str) -> Result<()> {

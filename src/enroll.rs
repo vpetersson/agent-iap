@@ -851,6 +851,96 @@ pub fn edit_upstream(
     save(path, document)
 }
 
+/// Add a credential to an upstream's `pool`, so requests rotate over it too.
+///
+/// Its own command rather than a flag on `upstream edit`: an edit sends the
+/// whole entry it wants to exist, and a console form that knows nothing of a
+/// pool would otherwise empty one every time somebody corrected a base URL.
+/// The entry's other fields are left exactly as written.
+pub fn pool_add(path: &Path, name: &str, reference: &str) -> Result<usize> {
+    let reference = reference.trim();
+    let parsed = SecretRef::parse(reference)
+        .context("a pool member is a credential *reference*, not the credential")?;
+    if parsed.is_inline() {
+        bail!(
+            "`literal:` puts the credential in the policy file itself — use `op://`, \
+             `env:` or `file:`, or `iap://NAME` after `agent-iap secret set NAME`, so the \
+             file stays safe to commit"
+        );
+    }
+    let mut document = read(path)?;
+    let existing = document_config(&document)?;
+    let index = upstream_index(&existing, name, path)?;
+    let entry = entry_mut(&mut document, "upstreams", index, path)?;
+    let pool = entry
+        .entry("pool")
+        .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .with_context(|| format!("upstream `{name}`: `pool` is not a list"))?;
+    pool.push(reference);
+    let size = pool.len() + 1;
+    // `validate()` refuses a scheme that cannot pool and a credential named
+    // twice, so neither reaches the file.
+    save(path, document)?;
+    Ok(size)
+}
+
+/// Take a credential out of an upstream's `pool`. `auth.secret` itself is not
+/// a pool member and is changed with `upstream edit`.
+pub fn pool_remove(path: &Path, name: &str, reference: &str) -> Result<usize> {
+    let reference = reference.trim();
+    let mut document = read(path)?;
+    let existing = document_config(&document)?;
+    let index = upstream_index(&existing, name, path)?;
+    let upstream = &existing.upstreams[index];
+    let Some(position) = upstream.pool.iter().position(|r| r.trim() == reference) else {
+        bail!(
+            "`{}` is not in upstream `{name}`'s pool{}",
+            crate::secrets::display_ref(reference),
+            match upstream.pool.is_empty() {
+                true => " — it has none".to_string(),
+                false => format!(
+                    " — it holds {}",
+                    upstream
+                        .pool
+                        .iter()
+                        .map(|r| format!("`{}`", crate::secrets::display_ref(r)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            }
+        );
+    };
+    let entry = entry_mut(&mut document, "upstreams", index, path)?;
+    let remaining = {
+        let pool = entry
+            .get_mut("pool")
+            .and_then(Item::as_array_mut)
+            .with_context(|| format!("upstream `{name}`: `pool` is not a list"))?;
+        pool.remove(position);
+        pool.len()
+    };
+    if remaining == 0 {
+        entry.remove("pool");
+    }
+    save(path, document)?;
+    Ok(remaining + 1)
+}
+
+fn upstream_index(config: &Config, name: &str, path: &Path) -> Result<usize> {
+    config
+        .upstreams
+        .iter()
+        .position(|up| up.name == name)
+        .with_context(|| {
+            format!(
+                "no upstream `{name}` in `{}`{}",
+                path.display(),
+                known(config.upstreams.iter().map(|up| up.name.as_str()))
+            )
+        })
+}
+
 /// Remove `[[upstreams]]`, and with `prune` everything that pointed at it.
 pub fn remove_upstream(path: &Path, name: &str, prune: bool) -> Result<Removal> {
     remove_service(path, name, prune, ServiceKind::Upstream)
