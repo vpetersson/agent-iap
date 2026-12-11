@@ -693,8 +693,16 @@ impl App {
         else {
             return;
         };
+        let dialogue = Dialogue::new(view.clone(), self.grant_ceiling_of(view));
         self.tab = Tab::Approvals;
-        self.modal = Some(Modal::Approve(Box::new(Dialogue::new(view.clone()))));
+        self.modal = Some(Modal::Approve(Box::new(dialogue)));
+    }
+
+    /// How long the agent behind `view` may be allowed on its target, if capped.
+    fn grant_ceiling_of(&self, view: &PendingView) -> Option<chrono::TimeDelta> {
+        self.state
+            .config()
+            .grant_ceiling(&view.request.agent, &view.request.target)
     }
 
     fn rows(&self) -> usize {
@@ -1290,7 +1298,8 @@ impl App {
             (Tab::Approvals, KeyCode::Enter) => {
                 if let Some(view) = self.selected().and_then(|at| self.pending.get(at)).cloned() {
                     self.dismissed.remove(&view.id);
-                    self.modal = Some(Modal::Approve(Box::new(Dialogue::new(view))));
+                    let grant_ceiling = self.grant_ceiling_of(&view);
+                    self.modal = Some(Modal::Approve(Box::new(Dialogue::new(view, grant_ceiling))));
                 }
             }
             (Tab::Approvals, KeyCode::Char('a')) => self.quick(Verdict::Allow),
@@ -3064,6 +3073,23 @@ fn upstream_edit_form(upstream: &UpstreamConfig) -> Form {
             .collect::<Vec<_>>()
             .join(", "),
     ));
+    let ceiling = upstream.grant_ceiling.as_ref();
+    fields.push(Field::prefilled(
+        "grant-ceiling-secs",
+        "grant ceiling",
+        "the longest any allow on this upstream may last, in seconds — empty for no ceiling",
+        &ceiling
+            .map(|ceiling| ceiling.secs.to_string())
+            .unwrap_or_default(),
+    ));
+    fields.push(Field::prefilled(
+        "uncapped-agents",
+        "uncapped agents",
+        "agents whose grants here are not capped",
+        &ceiling
+            .map(|ceiling| ceiling.uncapped_agents.join(", "))
+            .unwrap_or_default(),
+    ));
     fields.push(verify_field());
     Form::new(
         Intent::EditUpstream(upstream.name.clone()),
@@ -3592,7 +3618,7 @@ action = "ask"
             ..waiting()
         };
         app.pending = vec![view.clone()];
-        app.modal = Some(Modal::Approve(Box::new(approve::Dialogue::new(view))));
+        app.modal = Some(Modal::Approve(Box::new(approve::Dialogue::new(view, None))));
 
         let rendered = render(&mut app, 120, 34);
         println!("{rendered}");
@@ -4715,6 +4741,168 @@ action = "allow"
                 other.is_some()
             ),
         }
+    }
+
+    /// Open the edit form on the policy's `github` upstream with verification
+    /// off, so submitting it writes the file and calls nothing.
+    fn open_github_edit_form(app: &mut App) {
+        app.tab = Tab::Upstreams;
+        app.clamp_cursors();
+        app.handle(KeyEvent::from(KeyCode::Char('e'))).unwrap();
+        let Some(Modal::Form(form)) = &mut app.modal else {
+            panic!("`e` did not open the github upstream");
+        };
+        form.fields
+            .iter_mut()
+            .find(|field| field.key == "verify")
+            .unwrap()
+            .value = form::Value::Flag(false);
+    }
+
+    fn edit_github_grant_ceiling(app: &mut App, secs: &str, uncapped_agents: &str) {
+        open_github_edit_form(app);
+        let Some(Modal::Form(form)) = &mut app.modal else {
+            unreachable!()
+        };
+        set(form, "grant-ceiling-secs", secs);
+        set(form, "uncapped-agents", uncapped_agents);
+        app.handle(KeyEvent::from(KeyCode::Enter)).unwrap();
+    }
+
+    fn github_grant_ceiling_on_disk(app: &App) -> Option<crate::config::GrantCeiling> {
+        let text = std::fs::read_to_string(&app.policy.path).unwrap();
+        toml::from_str::<Config>(&text)
+            .unwrap()
+            .upstream("github")
+            .unwrap()
+            .grant_ceiling
+            .clone()
+    }
+
+    fn form_error(app: &App) -> String {
+        let Some(Modal::Form(form)) = &app.modal else {
+            panic!("the form closed");
+        };
+        form.error.clone().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn test_upstream_edit_form__when_a_grant_ceiling_is_filled_in__should_write_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_for_test(dir.path());
+        edit_github_grant_ceiling(&mut app, "300", "claude-code");
+        app.settle().await;
+
+        assert_eq!(
+            github_grant_ceiling_on_disk(&app),
+            Some(crate::config::GrantCeiling {
+                secs: 300,
+                uncapped_agents: vec!["claude-code".into()],
+            })
+        );
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn test_upstream_edit_form__when_opened_on_a_capped_upstream__should_show_its_ceiling_and_remove_it_when_cleared(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            dir.path(),
+            &POLICY.replace(
+                "auth = { type = \"bearer\", secret = \"env:AGENT_IAP_TEST_TOKEN\" }\n",
+                "auth = { type = \"bearer\", secret = \"env:AGENT_IAP_TEST_TOKEN\" }\n\
+                 grant_ceiling = { secs = 300, uncapped_agents = [\"claude-code\"] }\n",
+            ),
+        );
+        open_github_edit_form(&mut app);
+        let Some(Modal::Form(form)) = &mut app.modal else {
+            unreachable!()
+        };
+        assert_eq!(
+            (
+                form.text("grant-ceiling-secs"),
+                form.text("uncapped-agents")
+            ),
+            ("300".to_string(), "claude-code".to_string())
+        );
+
+        set(form, "grant-ceiling-secs", "");
+        set(form, "uncapped-agents", "");
+        app.handle(KeyEvent::from(KeyCode::Enter)).unwrap();
+        app.settle().await;
+
+        assert_eq!(github_grant_ceiling_on_disk(&app), None);
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn test_upstream_edit_form__when_the_ceiling_is_not_a_number__should_refuse_and_write_nothing(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_for_test(dir.path());
+        let before = std::fs::read_to_string(&app.policy.path).unwrap();
+        edit_github_grant_ceiling(&mut app, "5m", "");
+        app.settle().await;
+
+        assert_eq!(
+            (
+                form_error(&app),
+                std::fs::read_to_string(&app.policy.path).unwrap()
+            ),
+            (
+                "grant ceiling: `5m` is not a whole number of seconds".to_string(),
+                before
+            )
+        );
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn test_upstream_edit_form__when_uncapped_agents_are_given_without_a_ceiling__should_refuse_and_write_nothing(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_for_test(dir.path());
+        let before = std::fs::read_to_string(&app.policy.path).unwrap();
+        edit_github_grant_ceiling(&mut app, "", "claude-code");
+        app.settle().await;
+
+        assert_eq!(
+            (form_error(&app), std::fs::read_to_string(&app.policy.path).unwrap()),
+            (
+                "uncapped agents: they are exempt from a grant ceiling, and this upstream has none — \
+                 fill in the ceiling or clear the list"
+                    .to_string(),
+                before
+            )
+        );
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn test_upstream_edit_form__when_an_allow_rule_outlasts_the_new_ceiling__should_refuse_naming_the_rule(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(
+            dir.path(),
+            &format!(
+                "{POLICY}\n[[acl]]\nname = \"github-reads\"\ntarget = \"github\"\nmethods = [\"GET\"]\naction = \"allow\"\n"
+            ),
+        );
+        let before = std::fs::read_to_string(&app.policy.path).unwrap();
+        edit_github_grant_ceiling(&mut app, "300", "");
+        app.settle().await;
+
+        assert_eq!(
+            form_error(&app),
+            "the edit produced a policy file the proxy would reject: \
+             an allow rule outlasts a target's grant_ceiling:\n  \
+             acl[1] `github-reads` allows `claude-code` on `github` with no expiry; the ceiling there is 300s\n\
+             give each rule an `expires` within the ceiling, narrow its `agent`, \
+             or list the agent in the target's `uncapped_agents`"
+        );
+        assert_eq!(std::fs::read_to_string(&app.policy.path).unwrap(), before);
     }
 
     /// Pressing enter through the rule form prompts; it does not grant.

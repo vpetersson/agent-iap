@@ -305,8 +305,9 @@ impl ApprovalBroker {
         request: &AccessRequest,
         agent_name: &str,
         asked_by: Option<AskingRule>,
+        can_use_remembered_allow: bool,
     ) -> Outcome {
-        if let Some(verdict) = self.remembered_verdict(request) {
+        if let Some(verdict) = self.remembered_verdict(request, can_use_remembered_allow) {
             return Outcome::Remembered(verdict);
         }
         if !self.has_approver() {
@@ -510,11 +511,20 @@ impl ApprovalBroker {
     }
 
     /// The standing answer that covers this request, newest first.
-    fn remembered_verdict(&self, request: &AccessRequest) -> Option<Verdict> {
+    ///
+    /// An agent capped by its target's `grant_ceiling` passes `can_use_remembered_allow =
+    /// false`: an answer that lasts until exit is longer than any ceiling, so
+    /// only a remembered `deny` still stands for it.
+    fn remembered_verdict(
+        &self,
+        request: &AccessRequest,
+        can_use_remembered_allow: bool,
+    ) -> Option<Verdict> {
         self.remembered
             .lock()
             .iter()
             .rev()
+            .filter(|(_, verdict)| can_use_remembered_allow || *verdict != Verdict::Allow)
             .find(|(scope, _)| scope.matches(request))
             .map(|(_, verdict)| *verdict)
     }
@@ -558,7 +568,7 @@ mod tests {
     #[tokio::test]
     async fn denies_when_nothing_is_watching_the_queue() {
         let broker = ApprovalBroker::new(Duration::from_secs(5), false);
-        let outcome = broker.ask(&request(), "Claude", None).await;
+        let outcome = broker.ask(&request(), "Claude", None, true).await;
         assert_eq!(outcome, Outcome::NoApprover);
         assert_eq!(outcome.verdict(), Verdict::Deny);
     }
@@ -581,7 +591,7 @@ mod tests {
 
         let asker = {
             let broker = Arc::clone(&broker);
-            tokio::spawn(async move { broker.ask(&request(), "Claude", None).await })
+            tokio::spawn(async move { broker.ask(&request(), "Claude", None, true).await })
         };
 
         // Wait for it to appear in the queue, then answer it.
@@ -604,7 +614,7 @@ mod tests {
 
         let asker = {
             let broker = Arc::clone(&broker);
-            tokio::spawn(async move { broker.ask(&request(), "Claude", None).await })
+            tokio::spawn(async move { broker.ask(&request(), "Claude", None, true).await })
         };
         let id = loop {
             if let Some(view) = broker.list().into_iter().next() {
@@ -617,14 +627,14 @@ mod tests {
 
         // Same request again: answered from memory, without parking.
         assert_eq!(
-            broker.ask(&request(), "Claude", None).await,
+            broker.ask(&request(), "Claude", None, true).await,
             Outcome::Remembered(Verdict::Allow)
         );
         // A different path is a different decision and must be asked again.
         let other = AccessRequest::http("claude", "gh", "DELETE", "/repos/x");
         broker.set_has_approver(false);
         assert_eq!(
-            broker.ask(&other, "Claude", None).await,
+            broker.ask(&other, "Claude", None, true).await,
             Outcome::NoApprover
         );
 
@@ -649,7 +659,7 @@ mod tests {
         request: AccessRequest,
     ) -> tokio::task::JoinHandle<Outcome> {
         let broker = Arc::clone(broker);
-        tokio::spawn(async move { broker.ask(&request, "Claude", None).await })
+        tokio::spawn(async move { broker.ask(&request, "Claude", None, true).await })
     }
 
     /// The reported pile: an agent retries a parked call, and the console fills
@@ -809,7 +819,7 @@ mod tests {
     async fn an_unanswered_request_times_out_denied() {
         let broker = ApprovalBroker::new(Duration::from_millis(40), false);
         broker.set_has_approver(true);
-        let outcome = broker.ask(&request(), "Claude", None).await;
+        let outcome = broker.ask(&request(), "Claude", None, true).await;
         assert_eq!(outcome, Outcome::TimedOut);
         assert_eq!(outcome.verdict(), Verdict::Deny);
         assert_eq!(

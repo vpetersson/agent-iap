@@ -111,7 +111,15 @@ pub async fn clear(
             // "allow" — timeout, no approver, an explicit no — denies.
             let outcome = state
                 .broker
-                .ask(access, agent.display_name(), AskingRule::of(&decision))
+                .ask(
+                    access,
+                    agent.display_name(),
+                    AskingRule::of(&decision),
+                    state
+                        .config()
+                        .grant_ceiling(&agent.id, &access.target)
+                        .is_none(),
+                )
                 .await;
             if outcome.verdict() == Verdict::Deny {
                 return Err(Refusal::new(
@@ -147,6 +155,7 @@ fn phrase(access: &AccessRequest) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(non_snake_case)]
     use super::*;
     use crate::config::Config;
     use std::sync::Arc;
@@ -285,5 +294,84 @@ action = "ask"
 
         assert_eq!(refusal.code, "approval_denied");
         assert_eq!(refusal.rule, "confirm-writes");
+    }
+
+    fn state_with_ceiling(grant_ceiling: &str) -> Arc<AppState> {
+        let config: Config = toml::from_str(&format!(
+            r#"
+[audit]
+path = "/dev/null"
+stderr = false
+
+[[agents]]
+id = "claude"
+token_sha256 = "{hash}"
+
+[[upstreams]]
+name = "echo"
+base_url = "https://example.invalid"
+{grant_ceiling}
+
+[[acl]]
+name = "confirm-everything"
+target = "echo"
+action = "ask"
+"#,
+            hash = crate::identity::token_hash("iap_claude"),
+        ))
+        .unwrap();
+        AppState::build(config, false).unwrap()
+    }
+
+    fn remember_allow_until_quit(state: &AppState) {
+        state.broker.remember(
+            crate::approval::Scope {
+                agent: Some("claude".into()),
+                target: Some("echo".into()),
+                ..crate::approval::Scope::default()
+            },
+            Verdict::Allow,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clear__when_a_capped_agent_has_an_until_quit_allow__should_ask_again() {
+        let state = state_with_ceiling("grant_ceiling = { secs = 300 }");
+        remember_allow_until_quit(&state);
+        let access = AccessRequest::http("claude", "echo", "GET", "/v1/models");
+        let refusal = clear(&state, &caller(&state, "claude"), &access)
+            .await
+            .err()
+            .expect("the remembered allow must not stand for a capped agent");
+
+        assert_eq!(
+            (refusal.status, refusal.code, refusal.message, refusal.rule),
+            (
+                StatusCode::FORBIDDEN,
+                "approval_denied",
+                "held for approval by policy `confirm-everything` and not allowed (ask:no-approver-denied)".to_string(),
+                "confirm-everything".to_string(),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn test_clear__when_the_capped_target_lists_the_agent_as_uncapped__should_clear_its_until_quit_allow(
+    ) {
+        let state =
+            state_with_ceiling(r#"grant_ceiling = { secs = 300, uncapped_agents = ["claude"] }"#);
+        remember_allow_until_quit(&state);
+        let access = AccessRequest::http("claude", "echo", "GET", "/v1/models");
+        let cleared = clear(&state, &caller(&state, "claude"), &access)
+            .await
+            .unwrap_or_else(|refusal| panic!("{}", refusal.message));
+
+        assert_eq!(
+            (cleared.decision, cleared.rule),
+            (
+                "ask:allowed-remembered".to_string(),
+                "confirm-everything".to_string()
+            )
+        );
     }
 }

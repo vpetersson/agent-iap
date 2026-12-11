@@ -23,12 +23,12 @@
 //! edit is still outstanding, and it hears about every reload either of them
 //! causes.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::config::Config;
+use crate::config::{Config, GrantCeiling};
 use crate::enroll::{self, McpTransportSpec};
 use crate::list::{Inventory, ListOptions, What};
 use crate::profiles;
@@ -235,8 +235,16 @@ pub fn submit(policy: &Policy, form: &Form) -> Result<Effect> {
             let base_url = required(form, "base-url")?;
             let headers = form.pairs("set-header")?;
             let auth = form.auth().to_spec()?;
+            let grant_ceiling = grant_ceiling(form)?;
             enroll::checked(path, true, || {
-                enroll::edit_upstream(path, name, &base_url, &auth, &headers)?;
+                enroll::edit_upstream(
+                    path,
+                    name,
+                    &base_url,
+                    &auth,
+                    &headers,
+                    grant_ceiling.as_ref(),
+                )?;
                 Ok(((), Some(name.clone())))
             })?;
             Ok(Effect::wrote(
@@ -418,6 +426,27 @@ fn non_empty(values: Vec<String>, fallback: &str) -> Vec<String> {
     } else {
         values
     }
+}
+
+/// The form's `grant-ceiling-secs` and `uncapped-agents`, as the policy takes them.
+fn grant_ceiling(form: &Form) -> Result<Option<GrantCeiling>> {
+    let uncapped_agents = form.list("uncapped-agents");
+    let Some(secs) = form.opt("grant-ceiling-secs") else {
+        if !uncapped_agents.is_empty() {
+            bail!(
+                "uncapped agents: they are exempt from a grant ceiling, and this upstream has none — \
+                 fill in the ceiling or clear the list"
+            );
+        }
+        return Ok(None);
+    };
+    let Ok(secs) = secs.parse() else {
+        bail!("grant ceiling: `{secs}` is not a whole number of seconds");
+    };
+    Ok(Some(GrantCeiling {
+        secs,
+        uncapped_agents,
+    }))
 }
 
 #[cfg(test)]

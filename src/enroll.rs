@@ -43,7 +43,7 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
-use crate::config::{AclRuleConfig, Action, AuthConfig, Config};
+use crate::config::{AclRuleConfig, Action, AuthConfig, Config, GrantCeiling};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 
 use crate::identity;
@@ -813,6 +813,7 @@ pub fn edit_upstream(
     base_url: &str,
     auth: &AuthSpec,
     headers: &[(String, String)],
+    grant_ceiling: Option<&GrantCeiling>,
 ) -> Result<()> {
     check_base_url(base_url)?;
     check_secret_refs(auth)?;
@@ -846,6 +847,22 @@ pub fn edit_upstream(
                 table.insert(key, Value::from(value.as_str()));
             }
             entry["headers"] = toml_edit::value(table);
+        }
+    }
+    match grant_ceiling {
+        None => {
+            entry.remove("grant_ceiling");
+        }
+        Some(ceiling) => {
+            let mut table = toml_edit::InlineTable::new();
+            table.insert("secs", Value::from(i64::try_from(ceiling.secs)?));
+            if !ceiling.uncapped_agents.is_empty() {
+                table.insert(
+                    "uncapped_agents",
+                    Value::Array(ceiling.uncapped_agents.iter().map(String::as_str).collect()),
+                );
+            }
+            entry["grant_ceiling"] = toml_edit::value(table);
         }
     }
     save(path, document)
@@ -3506,6 +3523,7 @@ mod tests {
                 prefix: Some("token ".into()),
             },
             &[("accept".into(), "application/vnd.github+json".into())],
+            None,
         )
         .unwrap();
 
@@ -3568,7 +3586,7 @@ mod tests {
             let spec = AuthInput::of(&auth)
                 .to_spec()
                 .unwrap_or_else(|error| panic!("{auth:?} could not be read back: {error:#}"));
-            edit_upstream(&path, "github", "https://api.github.com", &spec, &[]).unwrap();
+            edit_upstream(&path, "github", "https://api.github.com", &spec, &[], None).unwrap();
 
             assert_eq!(
                 load(&path).upstream("github").unwrap().auth,
@@ -3588,6 +3606,7 @@ mod tests {
             "https://api.github.com",
             &AuthSpec::None,
             &[("accept".into(), "application/json".into())],
+            None,
         )
         .unwrap();
         edit_upstream(
@@ -3596,6 +3615,7 @@ mod tests {
             "https://api.github.com",
             &AuthSpec::None,
             &[],
+            None,
         )
         .unwrap();
 
@@ -3617,9 +3637,17 @@ mod tests {
                 secret: "literal:ghp_the_token_itself".into(),
             },
         ] {
-            edit_upstream(&path, "github", "https://api.github.com", &spec, &[]).unwrap_err();
+            edit_upstream(&path, "github", "https://api.github.com", &spec, &[], None).unwrap_err();
         }
-        edit_upstream(&path, "github", "api.github.com", &AuthSpec::None, &[]).unwrap_err();
+        edit_upstream(
+            &path,
+            "github",
+            "api.github.com",
+            &AuthSpec::None,
+            &[],
+            None,
+        )
+        .unwrap_err();
 
         let error = edit_upstream(
             &path,
@@ -3627,6 +3655,7 @@ mod tests {
             "https://api.github.com",
             &AuthSpec::None,
             &[],
+            None,
         )
         .unwrap_err()
         .to_string();

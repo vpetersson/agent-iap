@@ -136,6 +136,11 @@ auth = { type = "bearer", secret = "op://Private/GitHub/token" }
 [[upstreams]]
 name = "gcs"
 base_url = "https://storage.googleapis.com"
+# The longest any `allow` on this target may last, for every agent but the ones
+# in `uncapped_agents`. An `allow` rule without `expires`, or with more than
+# `secs` left on it, refuses to load; the console offers only the durations that
+# fit. For a target too sensitive to grant open-ended.
+# grant_ceiling = { secs = 300, uncapped_agents = ["prod-agent"] }
 
 [upstreams.auth]
 type = "service_account_jwt"
