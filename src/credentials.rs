@@ -74,6 +74,7 @@ impl CredentialInjector {
         auth: &AuthConfig,
         request: &mut reqwest::Request,
     ) -> Result<()> {
+        self.renew_due_references(auth).await;
         match auth {
             AuthConfig::None => {}
             AuthConfig::Bearer { secret } => {
@@ -272,8 +273,32 @@ impl CredentialInjector {
     /// there reads "the credential is accepted but not entitled here" — and
     /// this is the same line, in the path that carries live traffic.
     pub fn note_upstream_status(&self, target: &str, status: http::StatusCode, auth: &AuthConfig) {
-        if status == http::StatusCode::UNAUTHORIZED && auth.mints_tokens() {
+        if status != http::StatusCode::UNAUTHORIZED {
+            return;
+        }
+        if auth.mints_tokens() {
             self.invalidate(target);
+        }
+        for (_, reference) in auth.secret_fields() {
+            self.resolver.expire_rejected(reference);
+        }
+    }
+
+    /// Run any due `exec:` command this scheme reads, off the async runtime,
+    /// so the synchronous resolves in `apply` are answered from the cache
+    /// rather than blocking a worker on `gcloud`.
+    async fn renew_due_references(&self, auth: &AuthConfig) {
+        for (_, reference) in auth.secret_fields() {
+            if !self.resolver.is_due(reference) {
+                continue;
+            }
+            let resolver = Arc::clone(&self.resolver);
+            let reference = reference.to_string();
+            // A due reference is cached, so `resolve` answers with the last
+            // good value when the command fails; it has already logged why.
+            tokio::task::spawn_blocking(move || resolver.resolve(&reference).map(|_| ()))
+                .await
+                .ok();
         }
     }
 

@@ -52,7 +52,8 @@ fn build(state: Arc<AppState>, watcher: Option<Arc<Watcher>>) -> Router {
         .route("/status", get(status))
         .route("/pending", get(pending))
         .route("/decide", post(decide))
-        .route("/events", get(events));
+        .route("/events", get(events))
+        .route("/credentials/refresh", post(refresh_credential));
 
     if let Some(watcher) = watcher {
         operator = operator.route(
@@ -313,6 +314,47 @@ struct DecideBody {
     verdict: Verdict,
     #[serde(default)]
     remember: bool,
+}
+
+#[derive(Deserialize)]
+struct RefreshCredentialBody {
+    reference: String,
+}
+
+/// Re-read one credential from its source, leaving every other one alone.
+///
+/// Only a reference the loaded policy already names: the control plane must
+/// not become a way to run an `exec:` command, or read a file, that nobody
+/// wrote into the policy. A read that fails keeps the last good value.
+async fn refresh_credential(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RefreshCredentialBody>,
+) -> Response {
+    let Some(reference) = state
+        .config()
+        .secret_refs()
+        .into_iter()
+        .find(|reference| reference.trim() == body.reference.trim())
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            &format!(
+                "`{}` is not a reference the loaded policy names",
+                crate::secrets::display_ref(&body.reference)
+            ),
+        );
+    };
+    let resolver = Arc::clone(&state.resolver);
+    let outcome =
+        tokio::task::spawn_blocking(move || resolver.refresh(&reference).map(|_| ())).await;
+    match outcome {
+        Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(Err(failure)) => error(StatusCode::BAD_GATEWAY, &format!("{failure:#}")),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "refreshing the credential panicked",
+        ),
+    }
 }
 
 async fn decide(State(state): State<Arc<AppState>>, Json(body): Json<DecideBody>) -> Response {
