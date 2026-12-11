@@ -105,6 +105,10 @@ Ten levels exist for reasons that are not about permissions:
   change or a GitHub OIDC binding, because one bills and the other is a
   standing publish grant to a repository the proxy never sees. `sbomify-v1`
   has the same four levels on v1's paths.
+  `sbomify-mcp` has the same four levels on the MCP server's tools: `triage`
+  proposes a VEX statement for a person in sbomify to approve, `publish`
+  uploads artifacts, VEX and documents and cuts releases, and `write` is every
+  tool, because sbomify registers none that deletes or publishes outward.
 - **`screenly --access content`** (and `anthias`, `screenly-mcp`) is the
   person who edits what plays, not the one who runs the fleet: every read, plus
   creating and editing assets, playlists and labels. Deleting content prompts.
@@ -136,7 +140,7 @@ starting point that writes ordinary TOML, not a special case in the proxy.
 | Discourse | `discourse` (`--var host=…` — every forum is its own host, `--var scheme=http` for a plain-HTTP one) |
 | Graylog | `graylog` |
 | Sentry | `sentry` (sentry.io, `--var region=us\|de`), `sentry-self-hosted` (`--var host=…`), `sentry-mcp`, `sentry-mcp-self-hosted` |
-| sbomify | `sbomify` (API v2), `sbomify-v1` (deprecated, same token, `/sboms` and `team_key` paths), and `sbomify-self-hosted` / `sbomify-v1-self-hosted` for staging or an install of your own (`--var host=…`, `--var scheme=http` for a plain-HTTP one) |
+| sbomify | `sbomify` (API v2), `sbomify-v1` (deprecated, same token, `/sboms` and `team_key` paths), `sbomify-mcp` (the MCP server, 26.12.0 and later, same token), and `sbomify-self-hosted` / `sbomify-v1-self-hosted` / `sbomify-mcp-self-hosted` for staging or an install of your own (`--var host=…`, `--var scheme=http` for a plain-HTTP one) |
 | Screenly | `screenly` (API v4 and v4.1, `Authorization: Token`), `screenly-mcp` (the CLI's `screenly mcp`, same token), `anthias` (one self-hosted player, `--var host=… --var username=…`) |
 | balena | `balena` (balenaCloud), `openbalena` (an install of your own, `--var host=api.…`) — the same API, the same rules |
 | Hugging Face | `huggingface` (the Hub: search, metadata, downloads and commits), `huggingface-inference` (Inference Providers, the OpenAI-compatible router), `huggingface-mcp` (the hosted MCP server) — all one `hf_…` token |
@@ -286,6 +290,20 @@ file in the clear, while the token stays a reference.
   `sbomify-v1-self-hosted`: the same rules and probe at `--var host=…`, with a
   token from that install. Enrol them `--as sbomify-staging` (or similar) to
   keep them next to production.
+- **sbomify's MCP server would rather you signed in, and the proxy cannot.**
+  `/mcp` answers a bare call with a 401 pointing at its OAuth metadata, and a
+  client that speaks MCP OAuth signs a person in through the browser. That
+  session lives in the agent's client and reads only. The server also takes a
+  personal access token as a bearer token, which is what `sbomify-mcp` enrols,
+  so the credential stays in the proxy and writes are possible at all. The
+  token's scopes decide which tools `tools/list` returns, so a token without a
+  write scope shows `publish` nothing to publish with. No tool deletes, and the
+  outward acts — Trust Center visibility, publishing an advisory, approving VEX,
+  ENISA reports, members — are not tools, so no level reaches them. Rate limits
+  are per token and shared with the REST API: give the proxy a token of its own.
+  `sbomify-mcp-self-hosted` needs 26.12.0 or later, and the install answers MCP
+  only on the hostname in its `APP_BASE_URL` (or `MCP_ALLOWED_HOSTS`) — any
+  other name is a 421.
 - **A Discourse key should belong to one user.** The key goes upstream as
   `Api-Key`, and a *Single User* key acts as that user and needs nothing else.
   An *All Users* key acts as whoever an `Api-Username` header names — any
