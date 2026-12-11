@@ -211,15 +211,18 @@ pub struct Hits {
 
 pub struct Dialogue {
     pub view: PendingView,
+    /// The longest this agent may be allowed on this target, when it is capped.
+    grant_ceiling: Option<TimeDelta>,
     reaches: Vec<Reach>,
     duration: usize,
     reach: usize,
 }
 
 impl Dialogue {
-    pub fn new(view: PendingView) -> Self {
+    pub fn new(view: PendingView, grant_ceiling: Option<TimeDelta>) -> Self {
         let reaches = reaches(&view);
         Dialogue {
+            grant_ceiling,
             // Start on the narrowest grant. Anything else is a dialogue that
             // hands out more than was asked for when somebody hits enter.
             reach: reaches.len() - 1,
@@ -245,7 +248,12 @@ impl Dialogue {
                 self.reach = (self.reach + 1).min(self.reaches.len() - 1);
             }
             KeyCode::Up | KeyCode::Char('k') => self.reach = self.reach.saturating_sub(1),
-            KeyCode::Enter | KeyCode::Char('a') => return Some(self.answer(Verdict::Allow)),
+            KeyCode::Enter | KeyCode::Char('a') => {
+                if !self.fits_ceiling(Duration::ALL[self.duration]) {
+                    return None;
+                }
+                return Some(self.answer(Verdict::Allow));
+            }
             KeyCode::Char('d') => return Some(self.answer(Verdict::Deny)),
             _ => {}
         }
@@ -266,6 +274,18 @@ impl Dialogue {
         }
     }
 
+    /// Whether an `allow` for this long stays within the target's grant ceiling for this agent.
+    fn fits_ceiling(&self, duration: Duration) -> bool {
+        let Some(ceiling) = self.grant_ceiling else {
+            return true;
+        };
+        match duration {
+            Duration::Once => true,
+            Duration::For(_) => duration.ttl().is_some_and(|ttl| ttl <= ceiling),
+            Duration::UntilQuit | Duration::Forever => false,
+        }
+    }
+
     fn answer(&self, verdict: Verdict) -> Answer {
         Answer::Decide {
             verdict,
@@ -280,6 +300,14 @@ impl Dialogue {
     fn consequence(&self) -> String {
         let reach = &self.reaches[self.reach];
         let duration = Duration::ALL[self.duration];
+        if let (false, Some(ceiling)) = (self.fits_ceiling(duration), self.grant_ceiling) {
+            return format!(
+                "past {}'s {}s grant ceiling for {} — allow needs a shorter duration; deny still works",
+                self.view.request.target,
+                ceiling.num_seconds(),
+                self.view.agent_name
+            );
+        }
         match duration {
             // "This one request" is a lie whenever an agent has retried: the
             // row is several of them and they are all about to be answered.
@@ -503,13 +531,16 @@ impl Dialogue {
             let selected = index == self.duration;
             spans.push(Span::styled(
                 format!(" {} ", duration.label()),
-                if selected {
-                    Style::default()
+                match (selected, self.fits_ceiling(*duration)) {
+                    (true, _) => Style::default()
                         .fg(Color::Black)
                         .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Gray)
+                        .add_modifier(Modifier::BOLD),
+                    (false, true) => Style::default().fg(Color::Gray),
+                    // Still selectable: deny has no ceiling.
+                    (false, false) => Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::CROSSED_OUT),
                 },
             ));
             spans.push(Span::raw(" "));
@@ -574,6 +605,7 @@ impl Dialogue {
 
 #[cfg(test)]
 mod tests {
+    #![allow(non_snake_case)]
     use super::*;
     use crate::acl::AccessRequest;
 
@@ -592,12 +624,15 @@ mod tests {
 
     #[test]
     fn the_cursor_starts_on_the_narrowest_grant() {
-        let dialogue = Dialogue::new(view(AccessRequest::http(
-            "claude",
-            "github",
-            "POST",
-            "/repos/acme/api/issues",
-        )));
+        let dialogue = Dialogue::new(
+            view(AccessRequest::http(
+                "claude",
+                "github",
+                "POST",
+                "/repos/acme/api/issues",
+            )),
+            None,
+        );
         let Some(Answer::Decide {
             reach, duration, ..
         }) = ({
@@ -663,12 +698,15 @@ mod tests {
 
     #[test]
     fn widening_the_scope_widens_the_rule_it_would_write() {
-        let mut dialogue = Dialogue::new(view(AccessRequest::mcp(
-            "claude",
-            "sentry",
-            "tools/call",
-            "create_issue",
-        )));
+        let mut dialogue = Dialogue::new(
+            view(AccessRequest::mcp(
+                "claude",
+                "sentry",
+                "tools/call",
+                "create_issue",
+            )),
+            None,
+        );
         dialogue.handle(KeyEvent::from(KeyCode::Up));
         dialogue.handle(KeyEvent::from(KeyCode::Up));
         let Some(Answer::Decide { reach, .. }) =
@@ -688,10 +726,66 @@ mod tests {
 
     #[test]
     fn escape_leaves_the_request_waiting_rather_than_answering_it() {
-        let mut dialogue = Dialogue::new(view(AccessRequest::http("claude", "gh", "GET", "/x")));
+        let mut dialogue =
+            Dialogue::new(view(AccessRequest::http("claude", "gh", "GET", "/x")), None);
         assert!(matches!(
             dialogue.handle(KeyEvent::from(KeyCode::Esc)),
             Some(Answer::Dismiss)
         ));
+    }
+
+    fn capped_dialogue() -> Dialogue {
+        Dialogue::new(
+            view(AccessRequest::http("coding", "gcp", "GET", "/v1/instances")),
+            Some(TimeDelta::seconds(300)),
+        )
+    }
+
+    fn verdict_and_duration(answer: Option<Answer>) -> Option<(Verdict, Duration)> {
+        match answer? {
+            Answer::Decide {
+                verdict, duration, ..
+            } => Some((verdict, duration)),
+            Answer::Dismiss => None,
+        }
+    }
+
+    #[test]
+    fn test_handle__when_a_capped_agent_is_allowed_past_its_ceiling__should_keep_the_dialogue_open()
+    {
+        let mut dialogue = capped_dialogue();
+        dialogue.handle(KeyEvent::from(KeyCode::Right));
+        dialogue.handle(KeyEvent::from(KeyCode::Right));
+        assert_eq!(
+            (
+                verdict_and_duration(dialogue.handle(KeyEvent::from(KeyCode::Char('a')))),
+                dialogue.consequence()
+            ),
+            (
+                None,
+                "past gcp's 300s grant ceiling for Claude Code — allow needs a shorter duration; deny still works"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_handle__when_a_capped_agent_is_allowed_within_its_ceiling__should_answer() {
+        let mut dialogue = capped_dialogue();
+        dialogue.handle(KeyEvent::from(KeyCode::Right));
+        assert_eq!(
+            verdict_and_duration(dialogue.handle(KeyEvent::from(KeyCode::Char('a')))),
+            Some((Verdict::Allow, Duration::For("5m")))
+        );
+    }
+
+    #[test]
+    fn test_handle__when_a_capped_agent_is_denied_from_now_on__should_answer() {
+        let mut dialogue = capped_dialogue();
+        dialogue.handle(KeyEvent::from(KeyCode::Left));
+        assert_eq!(
+            verdict_and_duration(dialogue.handle(KeyEvent::from(KeyCode::Char('d')))),
+            Some((Verdict::Deny, Duration::Forever))
+        );
     }
 }

@@ -58,17 +58,52 @@ struct Harness {
 
 async fn spawn_proxy(extra_acl: &str) -> Harness {
     let upstream = spawn_upstream().await;
-    build_harness(&format!("http://{upstream}"), DEFAULT_AUTH, extra_acl).await
+    build_harness(
+        &format!("http://{upstream}"),
+        DEFAULT_AUTH,
+        "",
+        &format!("{BASE_ACL}{extra_acl}"),
+    )
+    .await
+}
+
+/// The rules every harness serves unless a test needs the list to itself.
+const BASE_ACL: &str = r#"
+[[acl]]
+name = "read-models"
+target = "echo"
+methods = ["GET"]
+paths = ["/v1/models", "/v1/models/*"]
+action = "allow"
+
+[[acl]]
+name = "send-messages"
+target = "echo"
+methods = ["POST"]
+paths = ["/v1/messages"]
+action = "allow"
+"#;
+
+/// A harness whose `echo` upstream carries `upstream_fields`, serving `acl` and nothing else.
+async fn spawn_proxy_with_upstream_fields(upstream_fields: &str, acl: &str) -> Harness {
+    let upstream = spawn_upstream().await;
+    build_harness(
+        &format!("http://{upstream}"),
+        DEFAULT_AUTH,
+        upstream_fields,
+        acl,
+    )
+    .await
 }
 
 const DEFAULT_AUTH: &str =
     r#"{ type = "header", header = "x-api-key", secret = "literal:sk-upstream-real" }"#;
 
 async fn spawn_proxy_with_upstream(base_url: &str, auth: &str) -> Harness {
-    build_harness(base_url, auth, "").await
+    build_harness(base_url, auth, "", BASE_ACL).await
 }
 
-async fn build_harness(upstream: &str, auth: &str, extra_acl: &str) -> Harness {
+async fn build_harness(upstream: &str, auth: &str, upstream_fields: &str, acl: &str) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
 
@@ -92,30 +127,19 @@ targets = ["echo", "notes"]
 name = "echo"
 base_url = "{upstream}"
 auth = {auth}
+{upstream_fields}
 
 [[mcp_servers]]
 name = "notes"
 command = "true"
-
-[[acl]]
-name = "read-models"
-target = "echo"
-methods = ["GET"]
-paths = ["/v1/models", "/v1/models/*"]
-action = "allow"
-
-[[acl]]
-name = "send-messages"
-target = "echo"
-methods = ["POST"]
-paths = ["/v1/messages"]
-action = "allow"
-{extra_acl}
+{acl}
 "#,
         audit = audit_path.display(),
         token_hash = agent_iap::identity::token_hash(AGENT_TOKEN),
         upstream = upstream,
         auth = auth,
+        upstream_fields = upstream_fields,
+        acl = acl,
     );
 
     let config: Config = toml::from_str(&config_text).unwrap();
@@ -866,4 +890,80 @@ action = "deny"
         Some("127.0.0.1:8081"),
         "`--listen` must never move the control plane onto another interface"
     );
+}
+
+/// An answer that stands until exit is longer than any ceiling, so the
+/// control plane refuses to remember an `allow` for a capped agent rather than
+/// storing one the proxy would then ignore. The question stays up, and a
+/// one-off answer still releases the call.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_decide__when_remembering_an_allow_for_a_capped_agent__should_refuse_and_leave_it_pending(
+) {
+    let harness = spawn_proxy_with_upstream_fields(
+        r#"grant_ceiling = { secs = 300 }"#,
+        r#"
+[[acl]]
+name = "confirm-deletes"
+target = "echo"
+methods = ["DELETE"]
+paths = ["/v1/**"]
+action = "ask"
+"#,
+    )
+    .await;
+    harness.state.broker.set_has_approver(true);
+
+    let url = format!("http://{}/echo/v1/models/opus", harness.proxy);
+    let call = tokio::spawn(async move {
+        client()
+            .delete(url)
+            .bearer_auth(AGENT_TOKEN)
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let pending_url = format!("http://{}/pending", harness.admin);
+    let id = loop {
+        let pending: Vec<Value> = client()
+            .get(&pending_url)
+            .bearer_auth(&harness.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(first) = pending.first() {
+            break first["id"].as_str().unwrap().to_string();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+
+    let remembered = client()
+        .post(format!("http://{}/decide", harness.admin))
+        .bearer_auth(&harness.admin_token)
+        .json(&serde_json::json!({ "id": id, "verdict": "allow", "remember": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remembered.status(), 409);
+    assert_eq!(
+        remembered.json::<Value>().await.unwrap(),
+        serde_json::json!({
+            "error": "`echo` has a 300s grant_ceiling for agent `claude`, and a remembered allow lasts until exit — answer without `remember`, or write an acl rule with `expires`"
+        })
+    );
+    assert_eq!(harness.state.broker.remembered_count(), 0);
+
+    let once = client()
+        .post(format!("http://{}/decide", harness.admin))
+        .bearer_auth(&harness.admin_token)
+        .json(&serde_json::json!({ "id": id, "verdict": "allow" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(once.status(), 200);
+    assert_eq!(call.await.unwrap().status(), 200);
 }

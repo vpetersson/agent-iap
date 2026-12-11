@@ -708,6 +708,7 @@ mod tests {
             headers: Default::default(),
             verify_path: None,
             op_account: None,
+            grant_ceiling: None,
         };
         let forwarded = forwarded_request_headers(
             &headers(&[
@@ -738,6 +739,7 @@ mod tests {
             headers: Default::default(),
             verify_path: None,
             op_account: None,
+            grant_ceiling: None,
         };
 
         // The agent said who it was, so the upstream hears both.

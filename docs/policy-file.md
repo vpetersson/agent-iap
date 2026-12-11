@@ -16,6 +16,10 @@ targets = ["anthropic", "github"]   # hard scope, checked before the ACL. Absent
 name = "anthropic"
 base_url = "https://api.anthropic.com"
 auth = { type = "header", header = "x-api-key", secret = "op://Private/Anthropic/credential" }
+# grant_ceiling = { secs = 300, uncapped_agents = ["prod-agent"] }
+                                    # no allow on this target may last longer,
+                                    # except for the agents listed
+                                    # (docs/agents.md § A ceiling on a target's grants)
 
 [[acl]]
 name = "anthropic-inference"        # this name appears in every audit record
@@ -30,7 +34,7 @@ action = "allow"                    # allow | deny | ask
 action = "deny"
 ```
 
-An `[[mcp_servers]]` block has the same shape, and `agent-iap mcp-server add`
+An `[[mcp_servers]]` block has the same shape, `grant_ceiling` included, and `agent-iap mcp-server add`
 writes one. Both it and `upstream add` take every credential scheme below.
 
 `*` and `**` are globs. In `paths`, `*` stops at `/` and `**` crosses it, so

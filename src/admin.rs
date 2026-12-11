@@ -316,6 +316,31 @@ struct DecideBody {
 }
 
 async fn decide(State(state): State<Arc<AppState>>, Json(body): Json<DecideBody>) -> Response {
+    if body.remember && body.verdict == Verdict::Allow {
+        let questions = state.broker.list();
+        let question = match &body.id {
+            Some(id) => questions.iter().find(|question| &question.id == id),
+            None => questions.first(),
+        };
+        if let Some(question) = question {
+            let request = &question.request;
+            if let Some(ceiling) = state
+                .config()
+                .grant_ceiling(&request.agent, &request.target)
+            {
+                return error(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "`{}` has a {}s grant_ceiling for agent `{}`, and a remembered allow lasts until exit — \
+                         answer without `remember`, or write an acl rule with `expires`",
+                        request.target,
+                        ceiling.num_seconds(),
+                        request.agent
+                    ),
+                );
+            }
+        }
+    }
     let delivered = match &body.id {
         Some(id) => state.broker.decide(id, body.verdict, body.remember),
         None => state.broker.decide_first(body.verdict, body.remember),
@@ -468,7 +493,15 @@ async fn authorize(
         Action::Ask => {
             let outcome = state
                 .broker
-                .ask(&access, agent.display_name(), AskingRule::of(&decision))
+                .ask(
+                    &access,
+                    agent.display_name(),
+                    AskingRule::of(&decision),
+                    state
+                        .config()
+                        .grant_ceiling(&agent.id, &access.target)
+                        .is_none(),
+                )
                 .await;
             record.decision = Some(outcome.label().to_string());
             AuthorizeResult {

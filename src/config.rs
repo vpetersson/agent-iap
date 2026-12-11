@@ -6,7 +6,7 @@
 //! credentials, so it is safe to keep in a repository.
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -396,6 +396,33 @@ pub struct AgentConfig {
     pub targets: Vec<String>,
 }
 
+/// An upper bound on how long any `allow` on one sensitive target may last.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantCeiling {
+    /// Seconds. `0` leaves only one-off approvals at the console.
+    pub secs: u64,
+    /// Agents whose grants on this target are not capped.
+    #[serde(default)]
+    pub uncapped_agents: Vec<String>,
+}
+
+impl GrantCeiling {
+    /// The ceiling `agent` is held to, or `None` when it is uncapped.
+    pub fn ceiling_for(&self, agent: &str) -> Option<TimeDelta> {
+        if self
+            .uncapped_agents
+            .iter()
+            .any(|uncapped| uncapped == agent)
+        {
+            return None;
+        }
+        Some(TimeDelta::seconds(
+            i64::try_from(self.secs).unwrap_or(i64::MAX),
+        ))
+    }
+}
+
 impl AgentConfig {
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
@@ -407,6 +434,9 @@ impl AgentConfig {
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub name: String,
+    /// The longest any `allow` on this target may last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_ceiling: Option<GrantCeiling>,
     pub base_url: String,
     #[serde(default)]
     pub auth: AuthConfig,
@@ -660,6 +690,9 @@ pub enum McpTransportKind {
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
     pub name: String,
+    /// The longest any `allow` on this target may last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_ceiling: Option<GrantCeiling>,
     #[serde(default)]
     pub transport: McpTransportKind,
     // stdio
@@ -898,6 +931,90 @@ impl Config {
         self.agents.iter().find(|a| a.id == id)
     }
 
+    /// Every target that carries a `grant_ceiling`, by name.
+    pub fn capped_targets(&self) -> impl Iterator<Item = (&str, &GrantCeiling)> {
+        let upstreams = self.upstreams.iter().filter_map(|upstream| {
+            Some((upstream.name.as_str(), upstream.grant_ceiling.as_ref()?))
+        });
+        let mcp_servers = self
+            .mcp_servers
+            .iter()
+            .filter_map(|server| Some((server.name.as_str(), server.grant_ceiling.as_ref()?)));
+        upstreams.chain(mcp_servers)
+    }
+
+    /// How long an `allow` for `agent` on `target` may last, if it is capped.
+    pub fn grant_ceiling(&self, agent: &str, target: &str) -> Option<TimeDelta> {
+        self.capped_targets()
+            .find(|(name, _)| *name == target)?
+            .1
+            .ceiling_for(agent)
+    }
+
+    /// Refuse every `allow` rule that reaches a capped target for an agent
+    /// held to its ceiling and would last longer than the ceiling from `now`.
+    ///
+    /// Measured from `now` rather than from when the rule was written, which
+    /// the file does not record: a rule that fit when it was written only gets
+    /// closer to its deadline, so it keeps fitting on every later load.
+    pub fn check_grant_ceilings(&self, now: DateTime<Utc>) -> Result<()> {
+        if self.acl_default.action == Action::Allow {
+            if let Some((target, _)) = self.capped_targets().next() {
+                bail!(
+                    "acl_default allows forever, so it would outlast the grant_ceiling of target `{target}`; \
+                     set acl_default to `ask` or `deny`"
+                );
+            }
+        }
+        let mut overruns = Vec::new();
+        for (index, rule) in self.acl.iter().enumerate() {
+            if rule.action != Action::Allow || rule.expired_at(now) {
+                continue;
+            }
+            let label = match &rule.name {
+                Some(name) => format!("acl[{index}] `{name}`"),
+                None => format!("acl[{index}]"),
+            };
+            let agent_glob =
+                crate::acl::plain_glob(&rule.agent).with_context(|| format!("{label}: agent"))?;
+            let target_glob =
+                crate::acl::plain_glob(&rule.target).with_context(|| format!("{label}: target"))?;
+            for (target, ceiling) in self.capped_targets() {
+                if !target_glob.is_match(target) {
+                    continue;
+                }
+                for agent in &self.agents {
+                    if !agent_glob.is_match(&agent.id) || ceiling.ceiling_for(&agent.id).is_none() {
+                        continue;
+                    }
+                    let lasts = match rule.expires {
+                        None => "with no expiry".to_string(),
+                        Some(expires) => {
+                            let remaining = (expires - now).num_seconds();
+                            if u64::try_from(remaining).is_ok_and(|secs| secs <= ceiling.secs) {
+                                continue;
+                            }
+                            format!("for another {remaining}s")
+                        }
+                    };
+                    overruns.push(format!(
+                        "  {label} allows `{}` on `{target}` {lasts}; the ceiling there is {}s",
+                        agent.id, ceiling.secs
+                    ));
+                }
+            }
+        }
+        if overruns.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "an allow rule outlasts a target's grant_ceiling:\n{}\n\
+             give each rule an `expires` within the ceiling, narrow its `agent`, \
+             or list the agent in the target's `uncapped_agents`",
+            overruns.join("\n")
+        )
+    }
+
     /// Structural checks that would otherwise surface as a confusing runtime failure.
     pub fn validate(&self) -> Result<()> {
         if let Some(reference) = &self.server.admin_token {
@@ -1018,6 +1135,16 @@ impl Config {
             }
         }
 
+        for (target, ceiling) in self.capped_targets() {
+            for agent in &ceiling.uncapped_agents {
+                if self.agent(agent).is_none() {
+                    bail!(
+                        "target `{target}`: grant_ceiling.uncapped_agents names agent `{agent}`, which is not a configured agent"
+                    );
+                }
+            }
+        }
+
         self.check_op_accounts()?;
 
         for (index, rule) in self.acl.iter().enumerate() {
@@ -1032,6 +1159,8 @@ impl Config {
                 bail!("{label}: `methods` and `paths` must not be empty lists");
             }
         }
+
+        self.check_grant_ceilings(Utc::now())?;
 
         Ok(())
     }
@@ -1386,6 +1515,7 @@ fn check_auth(auth: &AuthConfig, label: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(non_snake_case)]
     use super::*;
 
     const MINIMAL: &str = r#"
@@ -1691,6 +1821,229 @@ ca = "/root_ca.crt"
         let config: Config = toml::from_str(text).unwrap();
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("gen-token"), "{err}");
+    }
+
+    const CAPPED: &str = r#"
+[[agents]]
+id = "coding"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[[agents]]
+id = "ops"
+token_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+
+[[upstreams]]
+name = "gcp"
+base_url = "https://compute.googleapis.com"
+grant_ceiling = { secs = 300, uncapped_agents = ["ops"] }
+
+[[upstreams]]
+name = "github"
+base_url = "https://api.github.com"
+
+[[mcp_servers]]
+name = "sentry"
+transport = "http"
+url = "https://mcp.sentry.dev/mcp"
+grant_ceiling = { secs = 60 }
+"#;
+
+    fn capped_with(acl: &str) -> Config {
+        toml::from_str(&format!("{CAPPED}\n{acl}")).unwrap()
+    }
+
+    fn ceiling_clock() -> DateTime<Utc> {
+        "2026-12-08T12:00:00Z".parse().unwrap()
+    }
+
+    fn grant_ceiling_error(acl: &str) -> String {
+        capped_with(acl)
+            .check_grant_ceilings(ceiling_clock())
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_a_permanent_allow_reaches_a_capped_agent_on_a_capped_target__should_refuse_naming_the_rule(
+    ) {
+        assert_eq!(
+            grant_ceiling_error(
+                r#"
+[[acl]]
+name = "console-allow-coding-gcp"
+agent = "coding"
+target = "gcp"
+methods = ["GET"]
+action = "allow"
+"#
+            ),
+            "an allow rule outlasts a target's grant_ceiling:\n  \
+             acl[0] `console-allow-coding-gcp` allows `coding` on `gcp` with no expiry; the ceiling there is 300s\n\
+             give each rule an `expires` within the ceiling, narrow its `agent`, or list the agent in the target's `uncapped_agents`"
+        );
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_acl_default_allows_and_a_target_is_capped__should_refuse() {
+        assert_eq!(
+            grant_ceiling_error(
+                r#"
+[acl_default]
+action = "allow"
+"#
+            ),
+            "acl_default allows forever, so it would outlast the grant_ceiling of target `gcp`; \
+             set acl_default to `ask` or `deny`"
+        );
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_the_allow_expires_past_the_ceiling__should_refuse() {
+        assert_eq!(
+            grant_ceiling_error(
+                r#"
+[[acl]]
+agent = "coding"
+target = "gcp"
+action = "allow"
+expires = "2026-12-08T13:00:00Z"
+"#
+            ),
+            "an allow rule outlasts a target's grant_ceiling:\n  \
+             acl[0] allows `coding` on `gcp` for another 3600s; the ceiling there is 300s\n\
+             give each rule an `expires` within the ceiling, narrow its `agent`, or list the agent in the target's `uncapped_agents`"
+        );
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_the_allow_expires_within_the_ceiling__should_accept() {
+        let config = capped_with(
+            r#"
+[[acl]]
+agent = "coding"
+target = "gcp"
+action = "allow"
+expires = "2026-12-08T12:05:00Z"
+"#,
+        );
+        assert_eq!(config.check_grant_ceilings(ceiling_clock()).ok(), Some(()));
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_the_allow_has_already_expired__should_accept() {
+        let config = capped_with(
+            r#"
+[[acl]]
+agent = "coding"
+target = "gcp"
+action = "allow"
+expires = "2026-11-01T00:00:00Z"
+"#,
+        );
+        assert_eq!(config.check_grant_ceilings(ceiling_clock()).ok(), Some(()));
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_wildcard_rules_cover_capped_targets__should_refuse_each_capped_agent_and_target(
+    ) {
+        assert_eq!(
+            grant_ceiling_error(
+                r#"
+[[acl]]
+name = "everyone-reads-gcp"
+agent = "*"
+target = "gcp"
+methods = ["GET"]
+action = "allow"
+
+[[acl]]
+name = "coding-everywhere"
+agent = "coding"
+target = "*"
+action = "allow"
+"#
+            ),
+            "an allow rule outlasts a target's grant_ceiling:\n  \
+             acl[0] `everyone-reads-gcp` allows `coding` on `gcp` with no expiry; the ceiling there is 300s\n  \
+             acl[1] `coding-everywhere` allows `coding` on `gcp` with no expiry; the ceiling there is 300s\n  \
+             acl[1] `coding-everywhere` allows `coding` on `sentry` with no expiry; the ceiling there is 60s\n\
+             give each rule an `expires` within the ceiling, narrow its `agent`, or list the agent in the target's `uncapped_agents`"
+        );
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_the_allow_is_on_an_uncapped_target_or_for_an_uncapped_agent__should_accept(
+    ) {
+        let config = capped_with(
+            r#"
+[[acl]]
+agent = "coding"
+target = "github"
+action = "allow"
+
+[[acl]]
+agent = "ops"
+target = "gcp"
+action = "allow"
+"#,
+        );
+        assert_eq!(config.check_grant_ceilings(ceiling_clock()).ok(), Some(()));
+    }
+
+    #[test]
+    fn test_check_grant_ceilings__when_the_rule_asks_or_denies__should_accept() {
+        let config = capped_with(
+            r#"
+[[acl]]
+agent = "coding"
+target = "gcp"
+action = "deny"
+methods = ["DELETE"]
+
+[[acl]]
+agent = "coding"
+target = "gcp"
+action = "ask"
+"#,
+        );
+        assert_eq!(config.check_grant_ceilings(ceiling_clock()).ok(), Some(()));
+    }
+
+    #[test]
+    fn test_validate__when_uncapped_agents_names_an_unknown_agent__should_refuse() {
+        let mut config = capped_with("");
+        config.upstreams[0].grant_ceiling = Some(GrantCeiling {
+            secs: 300,
+            uncapped_agents: vec!["opps".into()],
+        });
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "target `gcp`: grant_ceiling.uncapped_agents names agent `opps`, which is not a configured agent"
+        );
+    }
+
+    #[test]
+    fn test_grant_ceiling__when_asked_about_capped_and_uncapped_pairs__should_answer_only_for_the_capped(
+    ) {
+        let config = capped_with("");
+        assert_eq!(
+            [
+                config.grant_ceiling("coding", "gcp"),
+                config.grant_ceiling("coding", "sentry"),
+                config.grant_ceiling("ops", "sentry"),
+                config.grant_ceiling("coding", "github"),
+                config.grant_ceiling("ops", "gcp"),
+                config.grant_ceiling("coding", "nowhere"),
+            ],
+            [
+                Some(chrono::TimeDelta::seconds(300)),
+                Some(chrono::TimeDelta::seconds(60)),
+                Some(chrono::TimeDelta::seconds(60)),
+                None,
+                None,
+                None,
+            ]
+        );
     }
 
     #[test]

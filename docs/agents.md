@@ -21,6 +21,48 @@ The credentials the proxy mints *upstream* expire too
 (`oauth2_client_credentials`, `service_account_jwt`), on the provider's clock.
 The agent never sees those at all.
 
+### A ceiling on a target's grants
+
+A rule's `expires` and the console's "5 min" are per grant: each time, somebody
+picks how long. `grant_ceiling` puts the limit on a sensitive target instead, so
+production cannot be opened for longer than a few minutes at a time by a stray
+"From now on" or an `acl add` without `--expires-in`. Agents trusted with
+longer grants are listed by name:
+
+```toml
+[[upstreams]]
+name = "gcp-compute"
+base_url = "https://compute.googleapis.com"
+# No allow on this target may last longer than 5 minutes,
+# except for the agents listed in `uncapped_agents`.
+grant_ceiling = { secs = 300, uncapped_agents = ["prod-agent"] }
+```
+
+`[[mcp_servers]]` take the same key. What it holds to:
+
+- **Every `allow` on a capped target must expire within `secs`, for every agent
+  it reaches that is not in `uncapped_agents`.** The check runs on every load and
+  on every write, against the whole rule list. It covers rules whose `agent` or
+  `target` is a glob (`*`, `gcp-*`) as well as ones that name them, and the error
+  names every rule that breaks it. The time left is measured from now, so a rule
+  that fitted when it was written still fits on every later load.
+- **The console offers only what fits.** In the dialogue, durations past the
+  ceiling are struck through and `a` does nothing on them. `Once` always works,
+  and deny works at any duration.
+- **"Until quit" does not stand on a capped target.** An answer that lasts until
+  exit is longer than any ceiling, so the proxy ignores a remembered `allow` for
+  a capped agent and asks again. `POST /decide` with `remember: true` is refused
+  with a 409. A remembered `deny` still holds.
+- **`acl_default` cannot be `allow`** while any target has a ceiling: a request
+  that matches no rule would get a grant with no end.
+- **`secs = 0` leaves only one-off approvals.** Every call on the target is
+  answered at the console one at a time.
+
+`ask` and `deny` rules are not affected: a ceiling limits only how long an
+`allow` lasts. The ceiling itself lives in the policy file, so anything that can
+write the file can raise or remove it. It catches mistakes; it does not stop
+someone who controls the file.
+
 ## What is exposed
 
 `check` validates; `list` inventories. At twenty service accounts and MCP

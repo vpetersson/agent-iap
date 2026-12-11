@@ -171,6 +171,11 @@ four different mechanisms:
   covers, and dies with it. The only answer that writes nothing.
 - **From now on** writes the same rule without a deadline.
 
+When the request's target has a [`grant_ceiling`](agents.md#a-ceiling-on-a-targets-grants)
+that the agent is not exempt from, the durations past the ceiling are struck through. The
+line above the buttons says the allow is past the ceiling, and `a` leaves the
+dialogue open until a shorter duration is picked. Deny works at any duration.
+
 Everything that writes a rule writes it *in front of* the `ask` that raised the
 question, because first match wins and an appended rule would sit behind it and
 never be reached. All of them are live in this process immediately.

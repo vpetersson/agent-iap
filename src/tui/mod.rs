@@ -693,8 +693,16 @@ impl App {
         else {
             return;
         };
+        let dialogue = Dialogue::new(view.clone(), self.grant_ceiling_of(view));
         self.tab = Tab::Approvals;
-        self.modal = Some(Modal::Approve(Box::new(Dialogue::new(view.clone()))));
+        self.modal = Some(Modal::Approve(Box::new(dialogue)));
+    }
+
+    /// How long the agent behind `view` may be allowed on its target, if capped.
+    fn grant_ceiling_of(&self, view: &PendingView) -> Option<chrono::TimeDelta> {
+        self.state
+            .config()
+            .grant_ceiling(&view.request.agent, &view.request.target)
     }
 
     fn rows(&self) -> usize {
@@ -1290,7 +1298,8 @@ impl App {
             (Tab::Approvals, KeyCode::Enter) => {
                 if let Some(view) = self.selected().and_then(|at| self.pending.get(at)).cloned() {
                     self.dismissed.remove(&view.id);
-                    self.modal = Some(Modal::Approve(Box::new(Dialogue::new(view))));
+                    let grant_ceiling = self.grant_ceiling_of(&view);
+                    self.modal = Some(Modal::Approve(Box::new(Dialogue::new(view, grant_ceiling))));
                 }
             }
             (Tab::Approvals, KeyCode::Char('a')) => self.quick(Verdict::Allow),
@@ -3592,7 +3601,7 @@ action = "ask"
             ..waiting()
         };
         app.pending = vec![view.clone()];
-        app.modal = Some(Modal::Approve(Box::new(approve::Dialogue::new(view))));
+        app.modal = Some(Modal::Approve(Box::new(approve::Dialogue::new(view, None))));
 
         let rendered = render(&mut app, 120, 34);
         println!("{rendered}");
