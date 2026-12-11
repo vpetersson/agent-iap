@@ -19,7 +19,7 @@
 //! leaves them picking between a grant that outlives the reason for it and
 //! being asked again in thirty seconds. Both of those end the same way.
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -252,6 +252,20 @@ impl Dialogue {
         None
     }
 
+    /// Take the queue's latest word on the question this dialogue is asking.
+    ///
+    /// The dialogue is raised from one reading of the queue and can then sit on
+    /// screen for as long as nobody answers it. Without this it goes on
+    /// reporting that reading — `waiting 0s` ten minutes later, and one request
+    /// when the agent has since retried five times. Only the view moves: the
+    /// rows and the cursor were chosen from the request, which a question with
+    /// the same id cannot have changed.
+    pub fn refresh(&mut self, view: &PendingView) {
+        if view.id == self.view.id {
+            self.view = view.clone();
+        }
+    }
+
     /// Pick a duration by position — what a click on a segment means.
     pub fn choose_duration(&mut self, index: usize) {
         if index < Duration::ALL.len() {
@@ -299,7 +313,7 @@ impl Dialogue {
                 Some(ttl) => format!(
                     "writes an acl rule {}, expiring {} — after that this asks again",
                     self.in_front_of(),
-                    (Utc::now() + ttl).format("at %H:%M on %-d %b"),
+                    wall_clock(Utc::now() + ttl, "at %H:%M on %-d %b"),
                 ),
                 None => "writes an acl rule with a deadline".into(),
             },
@@ -339,7 +353,11 @@ impl Dialogue {
                 // say it makes the operator read the body to find out what they
                 // are even looking at.
                 .title(format!(" {} is asking ", self.view.agent_name))
-                .title_bottom(format!(" waiting {}s ", self.view.waited_ms / 1000)),
+                // When, as well as how long. A count alone is a number an
+                // operator who looked away cannot place, and it is counted from
+                // the wall clock rather than from `waited_ms`, so it goes on
+                // moving for as long as the dialogue stays up.
+                .title_bottom(format!(" {} ", asked(&self.view, Utc::now()))),
             popup,
         );
 
@@ -572,6 +590,45 @@ impl Dialogue {
     }
 }
 
+/// `asked 12:01:33 · waiting 11m 42s` — when the oldest request behind a
+/// question parked, and how long ago that is as of `now`.
+pub fn asked(view: &PendingView, now: DateTime<Utc>) -> String {
+    let at = if (now - view.asked_at) < TimeDelta::hours(12) {
+        wall_clock(view.asked_at, "%H:%M:%S")
+    } else {
+        wall_clock(view.asked_at, "%H:%M on %-d %b")
+    };
+    format!("asked {at} · waiting {}", waited(now - view.asked_at))
+}
+
+/// How long something has waited, to the second while seconds still matter and
+/// coarser after: `42s`, `11m 42s`, `2h 05m`, `1d 3h`.
+pub fn waited(span: TimeDelta) -> String {
+    let seconds = span.num_seconds().max(0);
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{minutes}m {:02}s", seconds % 60),
+        3600..86_400 => format!("{hours}h {minutes:02}m"),
+        _ => format!("{days}d {hours}h"),
+    }
+}
+
+/// A moment as the operator's own clock reads it.
+///
+/// `DateTime<Utc>::format` prints UTC with nothing to say so, which reads as
+/// local time everywhere it is not — an expiry an hour out for half of Europe
+/// in summer. The zone is the system's, the same one a `local` schedule uses.
+pub fn wall_clock(at: DateTime<Utc>, format: &str) -> String {
+    match jiff::Timestamp::from_second(at.timestamp()) {
+        Ok(at) => jiff::tz::TimeZone::system()
+            .to_datetime(at)
+            .strftime(format)
+            .to_string(),
+        Err(_) => at.format(format).to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +640,7 @@ mod tests {
             summary: request.summary(),
             request,
             waited_ms: 0,
+            asked_at: Utc::now(),
             newest_ms: 0,
             waiting: 1,
             agent_name: "Claude Code".into(),
@@ -683,6 +741,47 @@ mod tests {
         assert!(
             reach.scope.method.is_none(),
             "and forgets the method with it"
+        );
+    }
+
+    #[test]
+    fn a_wait_reads_in_the_unit_that_still_matters() {
+        for (seconds, expected) in [
+            (-3, "0s"),
+            (0, "0s"),
+            (42, "42s"),
+            (60, "1m 00s"),
+            (702, "11m 42s"),
+            (3599, "59m 59s"),
+            (3600, "1h 00m"),
+            (7500, "2h 05m"),
+            (86_400 + 3 * 3600 + 59, "1d 3h"),
+        ] {
+            assert_eq!(waited(TimeDelta::seconds(seconds)), expected, "{seconds}s");
+        }
+    }
+
+    /// The footer says when the question was asked, as a time of day, and how
+    /// long ago that is — counted from `now`, not from when the view was taken.
+    #[test]
+    fn the_footer_says_when_it_was_asked_and_for_how_long() {
+        let now = Utc::now();
+        let mut view = view(AccessRequest::http("claude", "gh", "GET", "/x"));
+        view.asked_at = now - TimeDelta::seconds(702);
+        assert_eq!(
+            asked(&view, now),
+            format!(
+                "asked {} · waiting 11m 42s",
+                wall_clock(view.asked_at, "%H:%M:%S")
+            )
+        );
+
+        // Past half a day a bare time of day could be today's or yesterday's.
+        view.asked_at = now - TimeDelta::hours(26);
+        assert!(
+            asked(&view, now).contains(&wall_clock(view.asked_at, "%H:%M on %-d %b")),
+            "{}",
+            asked(&view, now)
         );
     }
 

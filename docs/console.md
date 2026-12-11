@@ -100,7 +100,7 @@ each retry is another request held on the same question. Those wait together.
 
 ```
 ┌ waiting for you ───────────────────────────────┐
-│▶    21s ×6 Claude Code xai POST /v1/tts        │
+│▶     21s ×6 Claude Code xai POST /v1/tts       │
 └────────────────────────────────────────────────┘
 ```
 
@@ -154,8 +154,15 @@ this much, for how long.
 │  — after that this asks again                                │
 │                                                              │
 │       d  Deny     a  Allow     esc  leave it waiting         │
-└──────────────────────────────── waiting 4s ──────────────────┘
+└─────────────────── asked 10:39:12 · waiting 4s ──────────────┘
 ```
+
+The bottom edge says when the oldest request behind the question was asked, by
+your own clock, and how long ago that is — and keeps counting for as long as the
+dialogue stays up, along with how many identical requests it now answers. A
+dialogue you walked away from says how stale it is when you come back, rather
+than the `waiting 0s` it opened with. Expiry times on this screen are in local
+time too.
 
 `←`/`→` picks how long, `↑`/`↓` picks how far, and the line above the buttons
 says what the pair of them will do. All of it is clickable. The durations are

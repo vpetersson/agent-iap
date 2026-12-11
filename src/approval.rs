@@ -8,6 +8,7 @@
 //! parked retries it, and the retries are the same question — see `Pending` —
 //! so they wait together and one answer releases all of them.
 
+use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,11 @@ pub struct PendingView {
     /// How long the oldest request behind this question has waited — the one
     /// closest to timing out.
     pub waited_ms: u64,
+    /// When that oldest request was parked, by the wall clock. `waited_ms` is a
+    /// count taken when this view was, and stops at whatever it said then; this
+    /// is what a surface that stays on screen counts from instead, and the only
+    /// one of the two that can be shown as a time of day.
+    pub asked_at: DateTime<Utc>,
     /// How long the newest has. Equal to `waited_ms` until a retry arrives,
     /// and after that the difference between a loop still running and one that
     /// gave up while the queue waited on a human.
@@ -179,6 +185,9 @@ struct Pending {
     /// When the first of these parked. The queue is oldest-first and the row
     /// reports this one, because it is the deadline that runs out first.
     created: Instant,
+    /// The same moment as `created`, by the wall clock rather than a monotonic
+    /// one: what the console prints as "asked at", which an `Instant` cannot be.
+    asked_at: DateTime<Utc>,
     /// When the most recent one did.
     latest: Instant,
     /// Everyone waiting on this answer, in arrival order. Keyed by a ticket so
@@ -384,6 +393,7 @@ impl ApprovalBroker {
                 agent_name: agent_name.to_string(),
                 asked_by,
                 created: now,
+                asked_at: Utc::now(),
                 latest: now,
                 waiters,
                 next_ticket: 1,
@@ -408,6 +418,7 @@ impl ApprovalBroker {
                 summary: pending.request.summary(),
                 request: pending.request.clone(),
                 waited_ms: pending.created.elapsed().as_millis() as u64,
+                asked_at: pending.asked_at,
                 newest_ms: pending.latest.elapsed().as_millis() as u64,
                 waiting: pending.waiters.len(),
                 agent_name: pending.agent_name.clone(),

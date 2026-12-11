@@ -147,6 +147,7 @@ immediately rather than parking the request for the full timeout.
 `/pending` lists questions rather than requests — see
 [§ The queue holds questions, not requests](console.md#the-queue-holds-questions-not-requests)
 . Each entry carries `waiting`, the number of identical calls one `/decide` on
-it releases, and `newest_ms` alongside `waited_ms` for how long ago the most
-recent of them arrived. `/status` reports the same pair as `pending`
+it releases, `asked_at` (RFC 3339, UTC) for when the oldest of them parked, and
+`newest_ms` alongside `waited_ms` for how long ago the most recent of them
+arrived. `/status` reports the same pair as `pending`
 (questions) and `waiting` (requests held up by them).
