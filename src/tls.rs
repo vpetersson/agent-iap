@@ -166,14 +166,21 @@ pub fn build(cert_pem: &str, key_pem: &str) -> Result<Arc<rustls::ServerConfig>>
     // The provider is named rather than left to the process default: the same
     // `ring` that the upstream client already uses, chosen here and not by
     // whichever crate happened to install a default first.
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .context("selecting TLS versions")?
-    .with_no_client_auth()
-    .with_single_cert(chain, key)
-    .map_err(|error| anyhow!("the certificate and the private key do not go together: {error}"))?;
+    //
+    // rustls 0.23.48 deprecated this constructor because the `ring` provider
+    // has no post-quantum key exchange. It is still supported and is the only
+    // way to build a `ring` provider; moving to `aws-lc-rs` for hybrid PQ key
+    // exchange is a separate decision (native build dependencies, packaging).
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .context("selecting TLS versions")?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .map_err(|error| {
+            anyhow!("the certificate and the private key do not go together: {error}")
+        })?;
 
     config.alpn_protocols = ALPN.iter().map(|protocol| protocol.to_vec()).collect();
     Ok(Arc::new(config))
