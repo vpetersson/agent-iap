@@ -37,6 +37,34 @@ writes one. Both it and `upstream add` take every credential scheme below.
 `/repos/*` does not silently grant everything under `/repos`. Unknown keys are a
 hard error — a typo must never quietly widen access.
 
+## Read-only upstreams
+
+```toml
+[[upstreams]]
+name = "github"
+base_url = "https://api.github.com"
+read_only = true
+```
+
+A `read_only` upstream takes GET, HEAD and OPTIONS and refuses every other
+method with `read_only`, whatever `[[acl]]` says. It is weighed in front of the
+rule list, the way the lockdown is, so an `allow` cannot get past it, and it
+leaves the rules alone: lifting it gives back exactly the access they granted.
+The audit log records the refusal against `<read-only>`.
+
+A request to it that carries `X-HTTP-Method-Override`, `X-HTTP-Method` or
+`X-Method-Override` is refused too, since some frameworks run a GET carrying
+one as the method it names.
+
+`agent-iap upstream read-only NAME` sets it, `--off` lifts it, and `w` on the
+console's upstreams pane switches it; the pane's `ACCESS` column shows which
+each upstream is.
+
+Two limits. It is judged by method alone: an API that reads over POST (GraphQL,
+most search endpoints) is cut off along with its writes, and one that writes
+over GET is not stopped. And it lives in the policy file, so anyone who can
+edit that can lift it.
+
 ## Credential schemes
 
 | `type` | Effect |

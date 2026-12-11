@@ -30,6 +30,7 @@ pub struct Cleared {
 /// A refused request, carrying enough for either surface to answer in its own
 /// idiom: an HTTP status for the proxy, a stable code, one sentence a human or
 /// a model can act on, and the rule label the audit record wants.
+#[derive(Debug, PartialEq)]
 pub struct Refusal {
     pub status: StatusCode,
     pub code: &'static str,
@@ -96,6 +97,17 @@ pub async fn clear(
             decision: "allow".into(),
             rule,
         }),
+        Action::Deny if rule == crate::acl::READ_ONLY => Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "read_only",
+            &rule,
+            format!(
+                "`{}` is read-only — {} is refused whatever the rules say; \
+                 only GET, HEAD and OPTIONS reach it",
+                access.target,
+                phrase(access)
+            ),
+        )),
         Action::Deny => Err(Refusal::new(
             StatusCode::FORBIDDEN,
             "policy_denied",
@@ -135,6 +147,38 @@ pub async fn clear(
 
 /// The request as it reads in a refusal, in the idiom of its own surface:
 /// `POST /v1/messages on `anthropic``, `tools/call `create_issue` on `github``.
+/// Headers some frameworks read as "treat this request as that method".
+const METHOD_OVERRIDE_HEADERS: [&str; 3] = [
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
+
+/// Why a request to a `read_only` upstream is refused before the gate, or
+/// `None`. A GET that the upstream would run as a DELETE is a write the ACL
+/// never sees, so the proxy and the MCP gateway both ask this first.
+pub fn method_override_refusal(
+    upstream: &crate::config::UpstreamConfig,
+    headers: &http::HeaderMap,
+) -> Option<Refusal> {
+    if !upstream.read_only {
+        return None;
+    }
+    let header = METHOD_OVERRIDE_HEADERS
+        .iter()
+        .find(|header| headers.contains_key(**header))?;
+    Some(Refusal::new(
+        StatusCode::FORBIDDEN,
+        "read_only",
+        crate::acl::READ_ONLY,
+        format!(
+            "`{}` is read-only and the request carries `{header}`, which asks the upstream \
+             to treat it as another method — send it without that header",
+            upstream.name
+        ),
+    ))
+}
+
 fn phrase(access: &AccessRequest) -> String {
     match access.kind {
         Kind::Http => format!("{} {} on `{}`", access.method, access.path, access.target),
@@ -147,6 +191,7 @@ fn phrase(access: &AccessRequest) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(non_snake_case)]
     use super::*;
     use crate::config::Config;
     use std::sync::Arc;
@@ -203,6 +248,39 @@ action = "allow"
 
         assert_eq!(cleared.decision, "allow");
         assert_eq!(cleared.rule, "read-models");
+    }
+
+    #[tokio::test]
+    async fn test_clear__when_a_read_only_upstream_is_asked_to_write__should_refuse_as_read_only() {
+        let state = state_with(
+            r#"
+read_only = true
+
+[[acl]]
+name = "wide-open"
+target = "*"
+methods = ["*"]
+paths = ["**"]
+action = "allow"
+"#,
+        );
+        let access = AccessRequest::http("claude", "echo", "DELETE", "/v1/things/7");
+        let refusal = clear(&state, &caller(&state, "claude"), &access)
+            .await
+            .err()
+            .expect("a read-only upstream refuses DELETE");
+
+        assert_eq!(
+            refusal,
+            Refusal {
+                status: StatusCode::FORBIDDEN,
+                code: "read_only",
+                message: "`echo` is read-only — DELETE /v1/things/7 on `echo` is refused \
+                          whatever the rules say; only GET, HEAD and OPTIONS reach it"
+                    .to_string(),
+                rule: "<read-only>".to_string(),
+            }
+        );
     }
 
     #[tokio::test]

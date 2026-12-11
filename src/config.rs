@@ -428,6 +428,12 @@ pub struct UpstreamConfig {
     /// `[secrets] op_account`.
     #[serde(default)]
     pub op_account: Option<String>,
+    /// Refuse every method but GET, HEAD and OPTIONS, whatever `[[acl]]` says.
+    ///
+    /// Weighed before the rule list, so an `allow` cannot get in front of it
+    /// and the rules stay in the file untouched for when it is lifted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Credential injection. Covers the schemes real APIs and MCP servers actually use.

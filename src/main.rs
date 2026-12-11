@@ -560,6 +560,18 @@ enum UpstreamCommand {
         #[arg(long, value_name = "SECS", default_value_t = 10)]
         timeout: u64,
     },
+    /// Let an upstream take only GET, HEAD and OPTIONS, whatever the rules
+    /// say. Leaves every `[[acl]]` rule as it is, so `--off` gives back
+    /// exactly the access they granted.
+    ReadOnly {
+        /// Name of the `[[upstreams]]` entry.
+        name: String,
+        #[command(flatten)]
+        config: ConfigArg,
+        /// Lift it, and let the rules decide writes again.
+        #[arg(long)]
+        off: bool,
+    },
     /// Remove a service, and stop injecting its credential.
     #[command(alias = "remove")]
     Rm {
@@ -1220,6 +1232,9 @@ fn main() -> Result<()> {
             path,
             timeout,
         }) => verify_upstreams(&config.config, name.as_deref(), path, timeout),
+        Command::Upstream(UpstreamCommand::ReadOnly { name, config, off }) => {
+            set_upstream_read_only(&config.config, &name, !off)
+        }
         Command::Upstream(UpstreamCommand::Rm {
             name,
             config,
@@ -3091,6 +3106,21 @@ fn remove_upstream(path: &Path, name: &str, prune: bool) -> Result<()> {
     println!("`/{name}/…` routes nowhere now, and its credential is no longer resolved.");
     report_removal(&removal, name);
     reload_notice("the running proxy still fronts it with the credential it already resolved");
+    Ok(())
+}
+
+fn set_upstream_read_only(path: &Path, name: &str, read_only: bool) -> Result<()> {
+    enroll::set_upstream_read_only(path, name, read_only)?;
+    match read_only {
+        true => {
+            println!("`{name}` is read-only: only GET, HEAD and OPTIONS reach it, whatever the rules say.");
+            reload_notice("it still takes the writes its rules allow");
+        }
+        false => {
+            println!("`{name}` takes writes again; its rules decide.");
+            reload_notice("it still refuses every write");
+        }
+    }
     Ok(())
 }
 

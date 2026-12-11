@@ -204,7 +204,7 @@ from a shell is a form here, over the same functions with the same validation:
 | --- | --- | --- |
 | approvals | the queue, and the request in full | `enter` `a` `d` `f` |
 | agents | id, name, targets, where its token comes from | `n` enrol · `e` edit · `t` new token · `x` revoke |
-| upstreams | base URL, scheme, credential reference, last verification | `n` add, from a profile or spelled out · `e` edit · `v` verify · `x` remove |
+| upstreams | base URL, read-only or read-write, scheme, credential reference, last verification | `n` add, from a profile or spelled out · `e` edit · `v` verify · `w` read-only on or off · `x` remove |
 | mcp | transport, command or URL, credential references, last verification | `n` add · `v` verify · `x` remove |
 | acl | every rule in match order, with its number and what is left of any deadline | `n` add · `x` remove · `R` reset to asking |
 | credentials | every reference the file names, and whether it still resolves | `c` re-check |

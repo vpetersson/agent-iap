@@ -71,10 +71,22 @@ pub struct UpstreamRow {
     pub auth: String,
     /// Credential *references*. Never a resolved secret.
     pub credentials: Vec<String>,
+    /// Only GET, HEAD and OPTIONS reach it, whatever the rules say.
+    pub read_only: bool,
     /// How many rules could reach this target as the `--agent`. `None` when no
     /// agent was named, because the count is meaningless across all of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rules: Option<usize>,
+}
+
+impl UpstreamRow {
+    /// The word both the console and `list` show for `read_only`.
+    pub fn describe_access(&self) -> &'static str {
+        match self.read_only {
+            true => "read-only",
+            false => "read-write",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -320,6 +332,7 @@ impl Inventory {
                     let mut row = vec![
                         u.name.clone(),
                         u.base_url.clone(),
+                        u.describe_access().to_string(),
                         u.auth.clone(),
                         join_or_none(&u.credentials),
                     ];
@@ -329,7 +342,7 @@ impl Inventory {
                     row
                 })
                 .collect();
-            let mut headers = vec!["NAME", "BASE URL", "AUTH", "CREDENTIAL"];
+            let mut headers = vec!["NAME", "BASE URL", "ACCESS", "AUTH", "CREDENTIAL"];
             if scoped {
                 headers.push("RULES");
             }
@@ -444,6 +457,7 @@ fn upstream_row(upstream: &UpstreamConfig, scope: Option<&Scope>) -> UpstreamRow
             .into_iter()
             .map(display_ref)
             .collect(),
+        read_only: upstream.read_only,
         rules: scope.map(|s| s.acl.rules_for(&s.agent.id, Kind::Http, &upstream.name)),
     }
 }

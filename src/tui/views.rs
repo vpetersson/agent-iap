@@ -216,7 +216,14 @@ pub fn agents(inventory: &Inventory) -> Table {
 
 pub fn upstreams(inventory: &Inventory, verified: &Verifications) -> Table {
     Table {
-        headers: vec!["NAME", "BASE URL", "AUTH", "CREDENTIAL", "VERIFIED"],
+        headers: vec![
+            "NAME",
+            "BASE URL",
+            "ACCESS",
+            "AUTH",
+            "CREDENTIAL",
+            "VERIFIED",
+        ],
         rows: inventory
             .upstreams
             .iter()
@@ -227,6 +234,7 @@ pub fn upstreams(inventory: &Inventory, verified: &Verifications) -> Table {
                     [
                         upstream.name.clone(),
                         upstream.base_url.clone(),
+                        upstream.describe_access().to_string(),
                         upstream.auth.clone(),
                         joined(&upstream.credentials, "—"),
                         status,

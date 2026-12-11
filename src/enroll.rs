@@ -851,6 +851,35 @@ pub fn edit_upstream(
     save(path, document)
 }
 
+/// Mark an upstream read-only, or lift it. Touches no `[[acl]]` rule: the
+/// mark is weighed in front of them, so lifting it gives back exactly the
+/// access the rules gave before.
+pub fn set_upstream_read_only(path: &Path, name: &str, read_only: bool) -> Result<()> {
+    let mut document = read(path)?;
+    let existing = document_config(&document)?;
+    let index = existing
+        .upstreams
+        .iter()
+        .position(|up| up.name == name)
+        .with_context(|| {
+            format!(
+                "no upstream `{name}` in `{}`{}",
+                path.display(),
+                known(existing.upstreams.iter().map(|up| up.name.as_str()))
+            )
+        })?;
+
+    let entry = entry_mut(&mut document, "upstreams", index, path)?;
+    match read_only {
+        true => entry["read_only"] = toml_edit::value(true),
+        // Removed rather than written as `false`, which is the default.
+        false => {
+            entry.remove("read_only");
+        }
+    }
+    save(path, document)
+}
+
 /// Remove `[[upstreams]]`, and with `prune` everything that pointed at it.
 pub fn remove_upstream(path: &Path, name: &str, prune: bool) -> Result<Removal> {
     remove_service(path, name, prune, ServiceKind::Upstream)
@@ -2104,6 +2133,7 @@ fn check_base_url(url: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(non_snake_case)]
     use super::*;
     use crate::init::{self, InitOptions, Template};
 
@@ -2119,6 +2149,86 @@ mod tests {
         })
         .unwrap();
         (dir, path)
+    }
+
+    const READ_ONLY_TOGGLE_POLICY: &str = r#"# Who may touch GitHub.
+[[upstreams]]
+name = "github" # the public API
+base_url = "https://api.github.com"
+
+[[upstreams]]
+name = "linear"
+base_url = "https://api.linear.app"
+
+[[acl]]
+name = "github-writes"
+target = "github"
+methods = ["POST"]
+paths = ["/repos/**"]
+action = "allow"
+"#;
+
+    fn toggle_policy() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iap.toml");
+        std::fs::write(&path, READ_ONLY_TOGGLE_POLICY).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn test_set_upstream_read_only__when_switched_on__should_mark_only_that_upstream_and_keep_rules_and_comments(
+    ) {
+        let (_dir, path) = toggle_policy();
+        set_upstream_read_only(&path, "github", true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"# Who may touch GitHub.
+[[upstreams]]
+name = "github" # the public API
+base_url = "https://api.github.com"
+read_only = true
+
+[[upstreams]]
+name = "linear"
+base_url = "https://api.linear.app"
+
+[[acl]]
+name = "github-writes"
+target = "github"
+methods = ["POST"]
+paths = ["/repos/**"]
+action = "allow"
+"#
+        );
+    }
+
+    #[test]
+    fn test_set_upstream_read_only__when_switched_back_off__should_leave_the_file_as_it_was() {
+        let (_dir, path) = toggle_policy();
+        set_upstream_read_only(&path, "github", true).unwrap();
+        set_upstream_read_only(&path, "github", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            READ_ONLY_TOGGLE_POLICY
+        );
+    }
+
+    #[test]
+    fn test_set_upstream_read_only__when_the_upstream_does_not_exist__should_refuse_and_write_nothing(
+    ) {
+        let (_dir, path) = toggle_policy();
+        let error = set_upstream_read_only(&path, "gitlab", true).unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!(
+                "no upstream `gitlab` in `{}` — the file has: github, linear",
+                path.display()
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            READ_ONLY_TOGGLE_POLICY
+        );
     }
 
     fn load(path: &Path) -> Config {

@@ -247,6 +247,15 @@ async fn proxy(
         ));
     }
 
+    if let Some(refusal) = crate::gate::method_override_refusal(upstream, &parts.headers) {
+        let mut record = record.clone();
+        record.decision = Some("deny".into());
+        record.rule = Some(refusal.rule);
+        return Err(Box::new(
+            Rejection::new(refusal.status, refusal.code, refusal.message).with_record(record),
+        ));
+    }
+
     // 3. May this agent address this target, does the credential presented
     // cover the request, and what does the policy say — including stopping on a
     // human when a rule says `ask`. The MCP gateway asks the same question of
@@ -708,6 +717,7 @@ mod tests {
             headers: Default::default(),
             verify_path: None,
             op_account: None,
+            read_only: false,
         };
         let forwarded = forwarded_request_headers(
             &headers(&[
@@ -738,6 +748,7 @@ mod tests {
             headers: Default::default(),
             verify_path: None,
             op_account: None,
+            read_only: false,
         };
 
         // The agent said who it was, so the upstream hears both.
