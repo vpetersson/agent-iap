@@ -471,7 +471,7 @@ mod tests {
                 .unwrap(),
         );
         for (name, value) in [
-            ("authorization", "AWS4-HMAC-SHA256 Credential=FAKE/…"),
+            ("authorization", "AWS4-HMAC-SHA256 Credential=FAKE/..."),
             ("x-amz-date", "19700101T000000Z"),
             ("x-amz-security-token", "someone-elses-session"),
             ("x-amz-content-sha256", "UNSIGNED-PAYLOAD"),
